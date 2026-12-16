@@ -2064,6 +2064,27 @@ async def _restore_daily_quota_keyboard(bot, chat_id, message_id):
     except Exception as exc:
         print(f"⚠️ No se pudo restaurar el teclado de cuotas: {exc}")
 
+
+def quota_confirmation_keyboard(selected_pct=None, selected_amount=None, confirm_pct=None):
+    """Teclado de previsualización: conserva confirmar/cancelar aunque el verde expire."""
+    base = quota_keyboard(selected_pct, selected_amount)
+    rows = list(base.inline_keyboard)
+    confirm_pct = selected_pct if confirm_pct is None else confirm_pct
+    rows.append([InlineKeyboardButton("✅ Confirmar y enviar cuota", callback_data=f"confirmquota_{int(round(float(confirm_pct or 0)*100))}")])
+    rows.append([InlineKeyboardButton("❌ Cancelar", callback_data="cancel_quota_preview")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _restore_quota_preview_keyboard(bot, chat_id, message_id, confirm_pct):
+    await asyncio.sleep(10)
+    try:
+        await bot.edit_message_reply_markup(
+            chat_id=chat_id, message_id=message_id,
+            reply_markup=quota_confirmation_keyboard(confirm_pct=confirm_pct)
+        )
+    except Exception as exc:
+        print(f"⚠️ No se pudo restaurar el teclado de confirmación de cuota: {exc}")
+
 def _quota_from_movement_description(desc):
     m = re.search(r"Cuota diaria\s+([0-9]+(?:,[0-9]+)?)%", desc or "")
     if not m:
@@ -2532,6 +2553,62 @@ async def show_daily_quotas(query):
 
 
 async def process_quota_callback(query, context, rate_decimal):
+    """Primero calcula y solicita confirmación; nunca acredita al seleccionar."""
+    if not is_admin(query.from_user.id):
+        await query.answer("⛔ No autorizado.", show_alert=True)
+        return
+    if get_today_wallet_fund() is None:
+        await query.answer("Primero debes registrar el fondo real de la billetera de hoy.", show_alert=True)
+        await show_daily_quotas(query)
+        return
+    if rate_decimal not in [round(x/100.0, 6) for x in DAILY_QUOTA_OPTIONS]:
+        await query.answer("Cuota no disponible.", show_alert=True)
+        return
+    report = sustainability_report(rate_decimal)
+    if report is None:
+        await query.answer("Primero debes registrar el fondo real de la billetera de hoy.", show_alert=True)
+        await show_daily_quotas(query)
+        return
+    if float(report["fund"]) <= 0:
+        await query.answer("El fondo debe ser mayor que cero.", show_alert=True)
+        await show_daily_quotas(query)
+        return
+    if float(report["active_capital"]) > 0 and float(report["available_after"]) < float(report["reserve_minimum"]) - 1e-9:
+        recommended = report["recommended_rate"]
+        rec_text = quota_label(recommended) if recommended else "ninguna de las cuotas disponibles"
+        await query.answer(
+            f"Cuota bloqueada: no conserva el 3% de reserva. Cuota máxima recomendada: {rec_text}.",
+            show_alert=True
+        )
+        await show_sustainability_panel(query, rate_decimal)
+        return
+
+    due = float(report["daily_cost"])
+    await query.answer("Importe calculado. Revisa antes de confirmar.")
+    await query.edit_message_text(
+        "🧾 *CONFIRMAR CUOTA DIARIA*\n\n"
+        f"📊 Cuota seleccionada: *{quota_label(rate_decimal)}*\n"
+        f"📈 Capital activo considerado: *{money(report['active_capital'])} USDT*\n"
+        f"💵 *Importe estimado a acreditar: {money(due)} USDT*\n\n"
+        "El importe aparece resaltado en verde durante 10 segundos.\n"
+        "⚠️ Todavía *NO se ha realizado ningún pago ni cambiado ningún saldo*.\n\n"
+        "Pulsa *Confirmar y enviar cuota* únicamente cuando quieras ejecutar la acreditación.",
+        parse_mode="Markdown",
+        reply_markup=quota_confirmation_keyboard(
+            round(float(rate_decimal) * 100.0, 2), due
+        )
+    )
+    if query.message:
+        context.application.create_task(
+            _restore_quota_preview_keyboard(
+                context.bot, query.message.chat_id, query.message.message_id,
+                round(float(rate_decimal) * 100.0, 2)
+            ),
+            name=f"quota-preview-{query.message.chat_id}-{query.message.message_id}",
+        )
+
+
+async def execute_quota_callback(query, context, rate_decimal):
     if get_today_wallet_fund() is None:
         await query.answer("Primero debes registrar el fondo real de la billetera de hoy.", show_alert=True)
         await show_daily_quotas(query)
@@ -3866,6 +3943,24 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("⬅️ Panel", callback_data="admin_home")]
             ])
         )
+        return
+
+    if data == "cancel_quota_preview":
+        if not is_admin(user_id):
+            await query.answer("⛔ No autorizado.", show_alert=True); return
+        await query.answer("Operación cancelada. No se realizó ningún pago.")
+        await show_daily_quotas(query)
+        return
+
+    if data.startswith("confirmquota_"):
+        if not is_admin(user_id):
+            await query.answer("⛔ No autorizado.", show_alert=True); return
+        try:
+            code = int(data.rsplit("_", 1)[1])
+            rate_decimal = code / 10000.0
+        except ValueError:
+            await query.answer("Cuota inválida.", show_alert=True); return
+        await execute_quota_callback(query, context, rate_decimal)
         return
 
     if data.startswith("quota_"):
