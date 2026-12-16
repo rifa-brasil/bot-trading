@@ -2037,19 +2037,25 @@ def _recent_quota_styles():
 
 
 def quota_keyboard():
+    # Telegram aplana los saltos de línea dentro de InlineKeyboardButton.
+    # Se usan dos filas por bloque: porcentaje seleccionable y monto alineado debajo.
     buttons = []
-    row = []
     recent_styles = _recent_quota_styles()
-    for pct in DAILY_QUOTA_OPTIONS:
-        estimate = _quota_estimate_for_pct(pct)
-        label = f"{DAILY_QUOTA_LABELS[pct]}\n{money(estimate)} USDT"
-        style = recent_styles.get(round(float(pct), 2))
-        row.append(_inline_button_with_style(label, f"quota_{int(round(pct*100))}", style))
-        if len(row) == 3:
-            buttons.append(row)
-            row = []
-    if row:
-        buttons.append(row)
+    options = list(DAILY_QUOTA_OPTIONS)
+    for start in range(0, len(options), 3):
+        chunk = options[start:start + 3]
+        percent_row = []
+        amount_row = []
+        for pct in chunk:
+            estimate = _quota_estimate_for_pct(pct)
+            style = recent_styles.get(round(float(pct), 2))
+            percent_row.append(_inline_button_with_style(
+                DAILY_QUOTA_LABELS[pct], f"quota_{int(round(pct*100))}", style
+            ))
+            amount_row.append(InlineKeyboardButton(
+                f"{money(estimate)} USDT", callback_data="monthly_noop"
+            ))
+        buttons.extend([percent_row, amount_row])
     buttons.append([InlineKeyboardButton("📅 Cuotas Mensuales", callback_data="monthly_quotas")])
     buttons.append([InlineKeyboardButton("⬅️ Panel", callback_data="admin_home")])
     return InlineKeyboardMarkup(buttons)
@@ -2450,15 +2456,22 @@ def sustainability_report(rate_decimal=None):
     }
 
 def sustainability_keyboard():
-    buttons=[]; row=[]
+    buttons = []
     report = sustainability_report()
-    for pct in DAILY_QUOTA_OPTIONS:
-        estimate = _quota_estimate_for_pct(pct) if report else 0.0
-        label = f"{DAILY_QUOTA_LABELS[pct]}\n{money(estimate)} USDT"
-        row.append(InlineKeyboardButton(label, callback_data=f"sustain_{int(round(pct*100)):02d}"))
-        if len(row)==3:
-            buttons.append(row); row=[]
-    if row: buttons.append(row)
+    options = list(DAILY_QUOTA_OPTIONS)
+    for start in range(0, len(options), 3):
+        chunk = options[start:start + 3]
+        percent_row = []
+        amount_row = []
+        for pct in chunk:
+            estimate = _quota_estimate_for_pct(pct) if report else 0.0
+            percent_row.append(InlineKeyboardButton(
+                DAILY_QUOTA_LABELS[pct], callback_data=f"sustain_{int(round(pct*100)):02d}"
+            ))
+            amount_row.append(InlineKeyboardButton(
+                f"{money(estimate)} USDT", callback_data="monthly_noop"
+            ))
+        buttons.extend([percent_row, amount_row])
     buttons.append([InlineKeyboardButton("✏️ Actualizar fondo de hoy", callback_data="sustain_enter_fund")])
     buttons.append([InlineKeyboardButton("⬅️ Panel", callback_data="admin_home")])
     return InlineKeyboardMarkup(buttons)
@@ -4842,17 +4855,23 @@ def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id):
     rows.append([InlineKeyboardButton(day, callback_data="monthly_noop") for day in weekday_names])
     cal = calendar.Calendar(firstweekday=0)
     for week in cal.monthdayscalendar(year, month):
-        row = []
+        day_row = []
+        pct_row = []
         for day in week:
             if day == 0:
-                row.append(InlineKeyboardButton("·", callback_data="monthly_noop"))
+                day_row.append(InlineKeyboardButton("·", callback_data="monthly_noop"))
+                pct_row.append(InlineKeyboardButton("·", callback_data="monthly_noop"))
             elif day in month_data["days"]:
                 payment = month_data["days"][day]
                 pct_label = f"{payment['pct']:.2f}%".replace(".", ",")
-                row.append(InlineKeyboardButton(f"{day}\n{pct_label}", callback_data=f"monthly_info_{payment['date'].replace('-', '')}"))
+                day_row.append(InlineKeyboardButton(
+                    str(day), callback_data=f"monthly_info_{payment['date'].replace('-', '')}"
+                ))
+                pct_row.append(InlineKeyboardButton(pct_label, callback_data="monthly_noop"))
             else:
-                row.append(InlineKeyboardButton(str(day), callback_data="monthly_noop"))
-        rows.append(row)
+                day_row.append(InlineKeyboardButton(str(day), callback_data="monthly_noop"))
+                pct_row.append(InlineKeyboardButton(" ", callback_data="monthly_noop"))
+        rows.extend([day_row, pct_row])
 
     # Botón informativo fijo con la suma de todas las cuotas pagadas en el mes.
     # Se coloca debajo de la cuadrícula del calendario.
