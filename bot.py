@@ -837,15 +837,12 @@ async def verify_channels_callback(query, context):
 # =========================================================
 
 def user_keyboard():
-    # Las consultas históricas se concentran dentro de 📜 Historial para
-    # mantener el menú principal limpio y evitar botones que Telegram pueda
-    # ocultar según el teclado anterior que conserve el cliente.
+    # Teclado organizado en dos columnas para mantener el panel compacto y uniforme.
     return ReplyKeyboardMarkup([
         ["👤 Mi cuenta", "💰 Planes de Inversión"],
-        ["🚀 Invertir Plan"],
-        ["🔄 Reinvertir saldo", "💸 Retirar"],
-        ["🤝 Referidos", "📜 Historial"],
-        ["📅 Cuotas Mensuales"],
+        ["🚀 Invertir Plan", "🔄 Reinvertir saldo"],
+        ["💸 Retirar", "🤝 Referidos"],
+        ["📜 Historial", "📅 Cuotas Mensuales"],
         ["📘 Guia de Usuario del bot de Inversion", "🆘 Soporte"],
         ["ℹ️ Información"],
     ], resize_keyboard=True, is_persistent=True)
@@ -857,16 +854,15 @@ def admin_keyboard():
     invested = conn.execute("SELECT COALESCE(SUM(capital),0) s FROM inversiones WHERE estado='activa'").fetchone()["s"]
     conn.close()
     return ReplyKeyboardMarkup([
+        # Fila informativa independiente: no ejecuta ninguna acción al pulsarla.
         [f"📥 Depositado: {money(deposited)} USDT\n📈 Invertido: {money(invested)} USDT"],
         ["👥 Usuarios", "📥 Depósitos"],
         ["📤 Retiros", "📈 Inversiones"],
         ["💾 Crear respaldo", "♻️ Restaurar respaldo"],
         ["🔒 Bloquear bot", "🔓 Desbloquear bot"],
         ["📊 Cuotas Diarias", "📅 Cuotas Mensuales"],
-        ["📊 Sostenibilidad Económica"],
-        ["📜 Historial General"],
-        ["📊 Estado"],
-        ["📢 Enviar mensaje"],
+        ["📊 Sostenibilidad Económica", "📜 Historial General"],
+        ["📊 Estado", "📢 Enviar mensaje"],
     ], resize_keyboard=True, is_persistent=True)
 
 def back_inline(callback="admin_home"):
@@ -2005,9 +2001,8 @@ def _quota_estimate_for_pct(pct):
     return float(report.get("quota_base", 0.0)) * (float(pct) / 100.0)
 
 def _small_button_amount(value):
-    """Representa el importe con caracteres Unicode pequeños en la segunda línea."""
-    small = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
-    return f"{money(value).translate(small)} ᵤₛᴅₜ"
+    """Importe uniforme para la segunda línea de los botones de cuotas."""
+    return f"{money(value)} USDT"
 
 
 def _inline_button_with_style(text, callback_data, style=None):
@@ -2594,7 +2589,7 @@ async def show_daily_payment_info(query, context, rate_decimal=None):
     if rate_decimal is None:
         buttons=[]; row_buttons=[]
         for rate in DAILY_QUOTA_OPTIONS:
-            row_buttons.append(InlineKeyboardButton(DAILY_QUOTA_LABELS[rate], callback_data=f"calcquota_{int(round(rate*100)):02d}"))
+            row_buttons.append(InlineKeyboardButton(f"{DAILY_QUOTA_LABELS[rate]}\n{_small_button_amount(_quota_estimate_for_pct(rate))}", callback_data=f"calcquota_{int(round(rate*100)):02d}"))
             if len(row_buttons) == 4:
                 buttons.append(row_buttons); row_buttons=[]
         if row_buttons:
@@ -4859,6 +4854,14 @@ def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id):
                 row.append(InlineKeyboardButton(str(day), callback_data="monthly_noop"))
         rows.append(row)
 
+    # Botón informativo fijo con la suma de todas las cuotas pagadas en el mes.
+    # Se coloca debajo de la cuadrícula del calendario.
+    monthly_total = money(month_data["total"])
+    rows.append([InlineKeyboardButton(
+        f"💰 Total pagado en el mes\n{monthly_total} USDT",
+        callback_data="monthly_noop"
+    )])
+
     index = all_month_keys.index(month_key)
     nav = []
     if index < len(all_month_keys) - 1:
@@ -5050,7 +5053,7 @@ async def handle_text_panel_action(update, context, action):
     if action == "admin_profit":
         buttons=[]; row_buttons=[]
         for rate in DAILY_QUOTA_OPTIONS:
-            row_buttons.append(InlineKeyboardButton(DAILY_QUOTA_LABELS[rate], callback_data=f"calcquota_{int(round(rate*100)):02d}"))
+            row_buttons.append(InlineKeyboardButton(f"{DAILY_QUOTA_LABELS[rate]}\n{_small_button_amount(_quota_estimate_for_pct(rate))}", callback_data=f"calcquota_{int(round(rate*100)):02d}"))
             if len(row_buttons) == 4:
                 buttons.append(row_buttons); row_buttons=[]
         if row_buttons:
