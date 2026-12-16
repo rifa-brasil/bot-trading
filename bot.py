@@ -861,7 +861,7 @@ def admin_keyboard():
         ["💾 Crear respaldo", "♻️ Restaurar respaldo"],
         ["🔒 Bloquear bot", "🔓 Desbloquear bot"],
         ["📊 Cuotas Diarias", "📅 Cuotas Mensuales"],
-        ["📊 Sostenibilidad Económica", "📜 Historial General"],
+        ["📊 Sostenibilidad\nEconómica", "📜 Historial General"],
         ["📊 Estado", "📢 Enviar mensaje"],
     ], resize_keyboard=True, is_persistent=True)
 
@@ -1389,7 +1389,7 @@ async def show_plans(query):
     row_buttons = []
     for amount in INVESTMENT_PLANS:
         row_buttons.append(InlineKeyboardButton(f"💰 {money(amount)} USDT", callback_data=f"plan_{amount}"))
-        if len(row_buttons) == 3:
+        if len(row_buttons) == 4:
             buttons.append(row_buttons)
             row_buttons = []
     if row_buttons:
@@ -2042,7 +2042,7 @@ def quota_keyboard():
     recent_styles = _recent_quota_styles()
     for pct in DAILY_QUOTA_OPTIONS:
         estimate = _quota_estimate_for_pct(pct)
-        label = f"{DAILY_QUOTA_LABELS[pct]}\n{_small_button_amount(estimate)}"
+        label = f"{DAILY_QUOTA_LABELS[pct]}\n{money(estimate)} USDT"
         style = recent_styles.get(round(float(pct), 2))
         row.append(_inline_button_with_style(label, f"quota_{int(round(pct*100))}", style))
         if len(row) == 3:
@@ -2454,7 +2454,7 @@ def sustainability_keyboard():
     report = sustainability_report()
     for pct in DAILY_QUOTA_OPTIONS:
         estimate = _quota_estimate_for_pct(pct) if report else 0.0
-        label = f"{DAILY_QUOTA_LABELS[pct]}\n{_small_button_amount(estimate)}"
+        label = f"{DAILY_QUOTA_LABELS[pct]}\n{money(estimate)} USDT"
         row.append(InlineKeyboardButton(label, callback_data=f"sustain_{int(round(pct*100)):02d}"))
         if len(row)==3:
             buttons.append(row); row=[]
@@ -2589,8 +2589,8 @@ async def show_daily_payment_info(query, context, rate_decimal=None):
     if rate_decimal is None:
         buttons=[]; row_buttons=[]
         for rate in DAILY_QUOTA_OPTIONS:
-            row_buttons.append(InlineKeyboardButton(f"{DAILY_QUOTA_LABELS[rate]}\n{_small_button_amount(_quota_estimate_for_pct(rate))}", callback_data=f"calcquota_{int(round(rate*100)):02d}"))
-            if len(row_buttons) == 4:
+            row_buttons.append(InlineKeyboardButton(f"{DAILY_QUOTA_LABELS[rate]}\n{money(_quota_estimate_for_pct(rate))} USDT", callback_data=f"calcquota_{int(round(rate*100)):02d}"))
+            if len(row_buttons) == 3:
                 buttons.append(row_buttons); row_buttons=[]
         if row_buttons:
             buttons.append(row_buttons)
@@ -4408,7 +4408,7 @@ async def private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "👥 Usuarios", "📥 Depósitos", "📤 Retiros", "📈 Inversiones",
             "💾 Crear respaldo", "♻️ Restaurar respaldo", "🔒 Bloquear bot",
             "🔓 Desbloquear bot", "📊 Cuotas Diarias", "📅 Cuotas Mensuales",
-            "📊 Sostenibilidad Económica", "📜 Historial General", "📊 Estado",
+            "📊 Sostenibilidad\nEconómica", "📜 Historial General", "📊 Estado",
             "📢 Enviar mensaje",
         }
         if text in admin_menu_texts or text.startswith("📥 Depositado:"):
@@ -4651,7 +4651,7 @@ async def private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📤 Retiros": "admin_withdrawals", "📈 Inversiones": "admin_investments",
         "💾 Crear respaldo": "admin_backup", "♻️ Restaurar respaldo": "admin_restore",
         "🔒 Bloquear bot": "admin_lock", "🔓 Desbloquear bot": "admin_unlock",
-        "📊 Cuotas Diarias": "admin_quotas", "📅 Cuotas Mensuales": "monthly_quotas", "📊 Sostenibilidad Económica": "admin_sustainability", "📜 Historial General": "admin_history_general",
+        "📊 Cuotas Diarias": "admin_quotas", "📅 Cuotas Mensuales": "monthly_quotas", "📊 Sostenibilidad\nEconómica": "admin_sustainability", "📜 Historial General": "admin_history_general",
         # Compatibilidad con un teclado antiguo que Telegram pudiera conservar temporalmente.
         "📊 Ganancias Diarias": "admin_history_general",
         "📊 Estado": "admin_status",
@@ -5053,8 +5053,8 @@ async def handle_text_panel_action(update, context, action):
     if action == "admin_profit":
         buttons=[]; row_buttons=[]
         for rate in DAILY_QUOTA_OPTIONS:
-            row_buttons.append(InlineKeyboardButton(f"{DAILY_QUOTA_LABELS[rate]}\n{_small_button_amount(_quota_estimate_for_pct(rate))}", callback_data=f"calcquota_{int(round(rate*100)):02d}"))
-            if len(row_buttons) == 4:
+            row_buttons.append(InlineKeyboardButton(f"{DAILY_QUOTA_LABELS[rate]}\n{money(_quota_estimate_for_pct(rate))} USDT", callback_data=f"calcquota_{int(round(rate*100)):02d}"))
+            if len(row_buttons) == 3:
                 buttons.append(row_buttons); row_buttons=[]
         if row_buttons:
             buttons.append(row_buttons)
