@@ -2046,7 +2046,7 @@ def quota_keyboard():
         for pct in options[start:start + 3]:
             estimate = _quota_estimate_for_pct(pct)
             style = recent_styles.get(round(float(pct), 2))
-            label = f"{DAILY_QUOTA_LABELS[pct]}\n{money(estimate)} USDT"
+            label = f"{DAILY_QUOTA_LABELS[pct]}\u2028{money(estimate)} USDT"
             row.append(_inline_button_with_style(label, f"quota_{int(round(pct*100))}", style))
         buttons.append(row)
     buttons.append([InlineKeyboardButton("📅 Cuotas Mensuales", callback_data="monthly_quotas")])
@@ -2456,7 +2456,7 @@ def sustainability_keyboard():
         row = []
         for pct in options[start:start + 3]:
             estimate = _quota_estimate_for_pct(pct) if report else 0.0
-            label = f"{DAILY_QUOTA_LABELS[pct]}\n{money(estimate)} USDT"
+            label = f"{DAILY_QUOTA_LABELS[pct]}\u2028{money(estimate)} USDT"
             row.append(InlineKeyboardButton(label, callback_data=f"sustain_{int(round(pct*100)):02d}"))
         buttons.append(row)
     buttons.append([InlineKeyboardButton("✏️ Actualizar fondo de hoy", callback_data="sustain_enter_fund")])
@@ -2589,7 +2589,7 @@ async def show_daily_payment_info(query, context, rate_decimal=None):
     if rate_decimal is None:
         buttons=[]; row_buttons=[]
         for rate in DAILY_QUOTA_OPTIONS:
-            row_buttons.append(InlineKeyboardButton(f"{DAILY_QUOTA_LABELS[rate]}\n{money(_quota_estimate_for_pct(rate))} USDT", callback_data=f"calcquota_{int(round(rate*100)):02d}"))
+            row_buttons.append(InlineKeyboardButton(f"{DAILY_QUOTA_LABELS[rate]}\u2028{money(_quota_estimate_for_pct(rate))} USDT", callback_data=f"calcquota_{int(round(rate*100)):02d}"))
             if len(row_buttons) == 3:
                 buttons.append(row_buttons); row_buttons=[]
         if row_buttons:
@@ -4847,7 +4847,7 @@ def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id):
             payment = month_data["days"].get(day)
             if payment:
                 pct_label = f"{payment['pct']:.2f}%".replace(".", ",")
-                label = f"{day}\n{pct_label}"
+                label = f"{day}\u2028{pct_label}"
                 callback = f"monthly_info_{payment['date'].replace('-', '')}"
             else:
                 label = str(day)
@@ -4856,8 +4856,11 @@ def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id):
         rows.append(row)
 
     monthly_total = money(month_data["total"])
-    rows.append([InlineKeyboardButton(
-        f"💰 Total pagado en el mes\n{monthly_total} USDT", callback_data="monthly_noop"
+    monthly_pct = f"{month_data['pct']:.2f}".replace(".", ",")
+    rows.append([_inline_button_with_style(
+        f"💰 Total del mes: {monthly_pct}%\u2028{monthly_total} USDT",
+        callback_data="monthly_noop",
+        style="success",
     )])
 
     index = all_month_keys.index(month_key)
@@ -5052,7 +5055,7 @@ async def handle_text_panel_action(update, context, action):
     if action == "admin_profit":
         buttons=[]; row_buttons=[]
         for rate in DAILY_QUOTA_OPTIONS:
-            row_buttons.append(InlineKeyboardButton(f"{DAILY_QUOTA_LABELS[rate]}\n{money(_quota_estimate_for_pct(rate))} USDT", callback_data=f"calcquota_{int(round(rate*100)):02d}"))
+            row_buttons.append(InlineKeyboardButton(f"{DAILY_QUOTA_LABELS[rate]}\u2028{money(_quota_estimate_for_pct(rate))} USDT", callback_data=f"calcquota_{int(round(rate*100)):02d}"))
             if len(row_buttons) == 3:
                 buttons.append(row_buttons); row_buttons=[]
         if row_buttons:
