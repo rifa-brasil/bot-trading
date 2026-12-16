@@ -5,6 +5,7 @@ import shutil
 import uuid
 import asyncio
 import re
+import calendar
 from io import BytesIO
 from html import escape
 from pathlib import Path
@@ -2003,38 +2004,60 @@ def _quota_estimate_for_pct(pct):
         return 0.0
     return float(report.get("quota_base", 0.0)) * (float(pct) / 100.0)
 
-def _recent_quota_markers():
+def _small_button_amount(value):
+    """Representa el importe con caracteres Unicode pequeños en la segunda línea."""
+    small = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+    return f"{money(value).translate(small)} ᵤₛᴅₜ"
+
+
+def _inline_button_with_style(text, callback_data, style=None):
+    """Usa estilos de Bot API 9.4; mantiene compatibilidad con PTB anterior."""
+    if not style:
+        return InlineKeyboardButton(text, callback_data=callback_data)
+    try:
+        return InlineKeyboardButton(text, callback_data=callback_data, style=style)
+    except TypeError:
+        return InlineKeyboardButton(text, callback_data=callback_data, api_kwargs={"style": style})
+
+
+def _recent_quota_styles():
+    today = datetime.strptime(local_today_str(), "%Y-%m-%d").date()
+    date_styles = {
+        today.strftime("%Y-%m-%d"): "success",                    # hoy: verde
+        (today - timedelta(days=1)).strftime("%Y-%m-%d"): "danger",   # ayer: rojo
+        (today - timedelta(days=2)).strftime("%Y-%m-%d"): "primary", # anteayer: azul
+    }
     conn = db()
-    rows = conn.execute("SELECT fecha FROM pagos_diarios ORDER BY fecha DESC LIMIT 3").fetchall()
+    rows = conn.execute(
+        "SELECT fecha,cuota FROM pagos_diarios WHERE fecha IN (?,?,?) ORDER BY fecha DESC",
+        tuple(date_styles.keys()),
+    ).fetchall()
     conn.close()
-    markers = {}
-    icons = ["🟢", "🔴", "🔵"]
-    for row, icon in zip(rows, icons):
-        markers[str(row["fecha"])] = icon
-    return markers
+    styles = {}
+    for item in rows:
+        pct = round(float(item["cuota"] or 0) * 100.0, 2)
+        if pct not in styles:
+            styles[pct] = date_styles[str(item["fecha"])]
+    return styles
+
 
 def quota_keyboard():
-    buttons=[]; row=[]
-    conn = db()
-    recent = conn.execute("SELECT fecha,total,cuota FROM pagos_diarios ORDER BY fecha DESC LIMIT 3").fetchall()
-    conn.close()
-    icons = ["🟢", "🔴", "🔵"]
-    for item, icon in zip(recent, icons):
-        pct_paid = float(item["cuota"] or 0) * 100.0
-        pct_label = f"{pct_paid:.2f}%".replace(".", ",")
-        short_date = str(item["fecha"])[8:10] + "/" + str(item["fecha"])[5:7]
-        buttons.append([InlineKeyboardButton(f"{icon} {short_date} · {pct_label} · {money(item['total'])} USDT", callback_data=f"monthly_info_{str(item['fecha']).replace('-', '')}")])
+    buttons = []
+    row = []
+    recent_styles = _recent_quota_styles()
     for pct in DAILY_QUOTA_OPTIONS:
         estimate = _quota_estimate_for_pct(pct)
-        label = f"{DAILY_QUOTA_LABELS[pct]}\n{money(estimate)} USDT"
-        row.append(InlineKeyboardButton(label, callback_data=f"quota_{int(round(pct*100))}"))
-        if len(row)==3:
-            buttons.append(row); row=[]
-    if row: buttons.append(row)
+        label = f"{DAILY_QUOTA_LABELS[pct]}\n{_small_button_amount(estimate)}"
+        style = recent_styles.get(round(float(pct), 2))
+        row.append(_inline_button_with_style(label, f"quota_{int(round(pct*100))}", style))
+        if len(row) == 3:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
     buttons.append([InlineKeyboardButton("📅 Cuotas Mensuales", callback_data="monthly_quotas")])
     buttons.append([InlineKeyboardButton("⬅️ Panel", callback_data="admin_home")])
     return InlineKeyboardMarkup(buttons)
-
 
 
 def _quota_from_movement_description(desc):
@@ -2436,7 +2459,7 @@ def sustainability_keyboard():
     report = sustainability_report()
     for pct in DAILY_QUOTA_OPTIONS:
         estimate = _quota_estimate_for_pct(pct) if report else 0.0
-        label = f"{DAILY_QUOTA_LABELS[pct]}\n{money(estimate)} USDT"
+        label = f"{DAILY_QUOTA_LABELS[pct]}\n{_small_button_amount(estimate)}"
         row.append(InlineKeyboardButton(label, callback_data=f"sustain_{int(round(pct*100)):02d}"))
         if len(row)==3:
             buttons.append(row); row=[]
@@ -3424,7 +3447,43 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "monthly_quotas":
         await send_monthly_quotas(query.message, user_id)
         return
+    if data == "monthly_noop":
+        return
+    if data.startswith("monthly_month_"):
+        try:
+            month_key = data.rsplit("_", 1)[1]
+            year, month = int(month_key[:4]), int(month_key[4:6])
+        except (ValueError, IndexError):
+            await query.answer("Mes inválido.", show_alert=True)
+            return
+        await show_monthly_calendar(query, user_id, year, month)
+        return
     if data.startswith("monthly_info_"):
+        date_key = data.replace("monthly_info_", "", 1)
+        try:
+            date_value = datetime.strptime(date_key, "%Y%m%d")
+            date_iso = date_value.strftime("%Y-%m-%d")
+        except ValueError:
+            await query.answer("Fecha inválida.", show_alert=True)
+            return
+        conn = db()
+        payment = conn.execute(
+            "SELECT fecha,total,inversiones,cuota FROM pagos_diarios WHERE fecha=?", (date_iso,)
+        ).fetchone()
+        conn.close()
+        if not payment:
+            await query.answer("No hay un pago registrado para ese día.", show_alert=True)
+            return
+        pct = float(payment["cuota"] or 0) * 100.0
+        await query.edit_message_text(
+            "📅 *DETALLE DE CUOTA DIARIA*\n\n"
+            f"Fecha: *{date_iso}*\n"
+            f"Cuota aplicada: *{pct:.2f}%*\n".replace(".", ",")
+            + f"Total acreditado: *{money(payment['total'])} USDT*\n"
+            + f"Inversiones procesadas: *{int(payment['inversiones'] or 0)}*",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver al calendario", callback_data=f"monthly_month_{date_value.strftime('%Y%m')}")], [InlineKeyboardButton("🏠 Panel", callback_data="admin_home" if is_admin(user_id) else "user_home")]]),
+        )
         return
 
     # La guía y el botón de registro deben funcionar antes de completar el registro,
@@ -4350,32 +4409,62 @@ async def private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.pop("await_sustainability_fund", None)
             await update.message.reply_text("❌ Registro cancelado.", reply_markup=admin_keyboard())
             return
-        try:
-            amount = float(text.strip().replace(" ", "").replace(",", "."))
-            if amount <= 0 or not math.isfinite(amount): raise ValueError
-        except (ValueError, TypeError):
-            await update.message.reply_text("⚠️ Importe inválido. Envía un fondo mayor que cero, por ejemplo `12500.75`, o escribe /cancelar.", parse_mode="Markdown")
-            return
-        today = local_today_str()
-        conn = db()
-        previous = conn.execute("SELECT fecha, monto FROM fondos_diarios WHERE fecha < ? ORDER BY fecha DESC LIMIT 1", (today,)).fetchone()
-        if previous and amount <= float(previous["monto"] or 0):
+        admin_menu_texts = {
+            "👥 Usuarios", "📥 Depósitos", "📤 Retiros", "📈 Inversiones",
+            "💾 Crear respaldo", "♻️ Restaurar respaldo", "🔒 Bloquear bot",
+            "🔓 Desbloquear bot", "📊 Cuotas Diarias", "📅 Cuotas Mensuales",
+            "📊 Sostenibilidad Económica", "📜 Historial General", "📊 Estado",
+            "📢 Enviar mensaje",
+        }
+        if text in admin_menu_texts or text.startswith("📥 Depositado:"):
+            # Se abandona la captura y el texto sigue al enrutador normal del panel.
+            context.user_data.pop("await_sustainability_fund", None)
+        else:
+            try:
+                amount = float(text.strip().replace(" ", "").replace(",", "."))
+                if amount <= 0 or not math.isfinite(amount):
+                    raise ValueError
+            except (ValueError, TypeError):
+                await update.message.reply_text(
+                    "⚠️ Importe inválido. Envía un fondo mayor que cero, por ejemplo `12500.75`, o escribe /cancelar.",
+                    parse_mode="Markdown",
+                )
+                return
+            today = local_today_str()
+            conn = db()
+            previous = conn.execute(
+                "SELECT fecha, monto FROM fondos_diarios WHERE fecha < ? ORDER BY fecha DESC LIMIT 1", (today,)
+            ).fetchone()
+            if previous and amount <= float(previous["monto"] or 0):
+                conn.close()
+                await update.message.reply_text(
+                    f"⚠️ El fondo declarado para hoy debe ser mayor que el último fondo registrado ({money(float(previous['monto'] or 0))} USDT, fecha {previous['fecha']}).\n\n"
+                    "Introduce el saldo real actualizado de la billetera. No declares una cifra mayor si el dinero no existe realmente.",
+                    parse_mode="Markdown",
+                )
+                return
+            conn.execute(
+                "INSERT OR REPLACE INTO fondos_diarios(fecha,monto,registrado_por,fecha_registro) VALUES(?,?,?,?)",
+                (today, amount, update.effective_user.id, now_iso()),
+            )
+            conn.commit()
             conn.close()
+            context.user_data.pop("await_sustainability_fund", None)
             await update.message.reply_text(
-                f"⚠️ El fondo declarado para hoy debe ser mayor que el último fondo registrado ({money(float(previous['monto'] or 0))} USDT, fecha {previous['fecha']}).\n\n"
-                "Introduce el saldo real actualizado de la billetera. No declares una cifra mayor si el dinero no existe realmente.",
-                parse_mode="Markdown")
+                f"✅ Fondo diario registrado: *{money(amount)} USDT* para {today}.",
+                parse_mode="Markdown",
+                reply_markup=admin_keyboard(),
+            )
+            class _SustainabilityTextQuery:
+                def __init__(self, message, user):
+                    self.message = message
+                    self.from_user = user
+                async def edit_message_text(self, *args, **kwargs):
+                    return await update.message.reply_text(*args, **kwargs)
+                async def answer(self, *args, **kwargs):
+                    return None
+            await show_sustainability_panel(_SustainabilityTextQuery(update.message, update.effective_user))
             return
-        conn.execute("INSERT OR REPLACE INTO fondos_diarios(fecha,monto,registrado_por,fecha_registro) VALUES(?,?,?,?)", (today, amount, update.effective_user.id, now_iso()))
-        conn.commit(); conn.close()
-        context.user_data.pop("await_sustainability_fund", None)
-        await update.message.reply_text(f"✅ Fondo diario registrado: *{money(amount)} USDT* para {today}.", parse_mode="Markdown", reply_markup=admin_keyboard())
-        class _SustainabilityTextQuery:
-            def __init__(self, message, user): self.message=message; self.from_user=user
-            async def edit_message_text(self, *args, **kwargs): return await update.message.reply_text(*args, **kwargs)
-            async def answer(self, *args, **kwargs): return None
-        await show_sustainability_panel(_SustainabilityTextQuery(update.message, update.effective_user))
-        return
 
     if not is_admin(update.effective_user.id):
         row = get_user(update.effective_user.id)
@@ -4584,8 +4673,8 @@ async def private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Compatibilidad temporal con un teclado antiguo.
     }
 
+    # El botón superior de totales es solo informativo: al pulsarlo no ejecuta acciones.
     if is_admin(update.effective_user.id) and text.startswith("📥 Depositado:"):
-        await handle_text_panel_action(update, context, "admin_users")
         return
 
     # El teclado inferior funciona como panel fijo.
@@ -4729,48 +4818,107 @@ async def private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
 
+def _monthly_rows_by_month():
+    conn = db()
+    rows = conn.execute("SELECT fecha,total,inversiones,cuota FROM pagos_diarios ORDER BY fecha ASC").fetchall()
+    conn.close()
+    months = {}
+    for row in rows:
+        try:
+            dt = datetime.strptime(str(row["fecha"]), "%Y-%m-%d")
+        except ValueError:
+            continue
+        key = dt.strftime("%Y%m")
+        month_names = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+        month_name = f"{month_names[dt.month - 1].capitalize()} {dt.year}"
+        entry = months.setdefault(key, {"year": dt.year, "month": dt.month, "name": month_name, "days": {}, "pct": 0.0, "total": 0.0})
+        pct = float(row["cuota"] or 0) * 100.0
+        total = float(row["total"] or 0)
+        entry["days"][dt.day] = {"date": dt.strftime("%Y-%m-%d"), "pct": pct, "total": total, "investments": int(row["inversiones"] or 0)}
+        entry["pct"] += pct
+        entry["total"] += total
+    return months
+
+
+def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id):
+    year, month = month_data["year"], month_data["month"]
+    rows = []
+    weekday_names = ["Lu", "Ma", "Mi", "Ju", "Vi", "Sa", "Do"]
+    rows.append([InlineKeyboardButton(day, callback_data="monthly_noop") for day in weekday_names])
+    cal = calendar.Calendar(firstweekday=0)
+    for week in cal.monthdayscalendar(year, month):
+        row = []
+        for day in week:
+            if day == 0:
+                row.append(InlineKeyboardButton("·", callback_data="monthly_noop"))
+            elif day in month_data["days"]:
+                payment = month_data["days"][day]
+                pct_label = f"{payment['pct']:.2f}%".replace(".", ",")
+                row.append(InlineKeyboardButton(f"{day}\n{pct_label}", callback_data=f"monthly_info_{payment['date'].replace('-', '')}"))
+            else:
+                row.append(InlineKeyboardButton(str(day), callback_data="monthly_noop"))
+        rows.append(row)
+
+    index = all_month_keys.index(month_key)
+    nav = []
+    if index < len(all_month_keys) - 1:
+        nav.append(InlineKeyboardButton("◀️ Anterior", callback_data=f"monthly_month_{all_month_keys[index + 1]}"))
+    if index > 0:
+        nav.append(InlineKeyboardButton("Siguiente ▶️", callback_data=f"monthly_month_{all_month_keys[index - 1]}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("⬅️ Panel" if is_admin(user_id) else "⬅️ Menú", callback_data="admin_home" if is_admin(user_id) else "user_home")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def show_monthly_calendar(query, user_id, year, month):
+    months = _monthly_rows_by_month()
+    month_key = f"{year:04d}{month:02d}"
+    if month_key not in months:
+        await query.answer("No hay pagos registrados en ese mes.", show_alert=True)
+        return
+    item = months[month_key]
+    pct_total = f"{item['pct']:.2f}%".replace(".", ",")
+    text = (
+        "📅 *HISTÓRICO DE CUOTAS MENSUALES*\n\n"
+        f"🗓️ *{item['name']}*\n"
+        "Selecciona un día del calendario para ver el detalle del pago.\n\n"
+        f"Σ Total de porcentajes del mes: *{pct_total}*\n"
+        f"💰 Total pagado del mes: *{money(item['total'])} USDT*"
+    )
+    await query.edit_message_text(
+        text,
+        parse_mode="Markdown",
+        reply_markup=_monthly_calendar_markup(month_key, item, sorted(months.keys()), user_id),
+    )
+
+
 async def send_monthly_quotas(message, user_id):
     if not is_admin(user_id) and not get_user(user_id):
         await message.reply_text("Primero debes completar tu registro.")
         return
-    conn = db()
-    rows = conn.execute("SELECT fecha,total,inversiones,cuota FROM pagos_diarios ORDER BY fecha DESC").fetchall()
-    conn.close()
-    if not rows:
-        await message.reply_text("📅 Aún no hay cuotas diarias registradas.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver", callback_data="admin_home" if is_admin(user_id) else "user_home")]]))
+    months = _monthly_rows_by_month()
+    if not months:
+        await message.reply_text(
+            "📅 Aún no hay cuotas diarias registradas.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver", callback_data="admin_home" if is_admin(user_id) else "user_home")]]),
+        )
         return
-    months = {}
-    for r in rows:
-        try:
-            dt = datetime.strptime(str(r["fecha"]), "%Y-%m-%d")
-            key = dt.strftime("%Y-%m")
-            month_names = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
-            month_name = f"{month_names[dt.month - 1].capitalize()} {dt.year}"
-        except Exception:
-            continue
-        months.setdefault(key, {"name": month_name, "rows": [], "pct": 0.0, "total": 0.0})
-        pct = float(r["cuota"] or 0) * 100.0
-        months[key]["rows"].append((str(r["fecha"]), pct, float(r["total"] or 0)))
-        months[key]["pct"] += pct
-        months[key]["total"] += float(r["total"] or 0)
-    buttons = []
-    info_buttons_added = 0
-    lines = ["📅 *HISTÓRICO DE CUOTAS MENSUALES*", ""]
-    for key in sorted(months.keys(), reverse=True):
-        m = months[key]
-        lines.append(f"🗓️ *{m['name']}*")
-        for date, pct, total in m["rows"]:
-            label_date = date[8:10] + "/" + date[5:7]
-            label_pct = f"{pct:.2f}%".replace(".", ",")
-            lines.append(f"• {label_date} — {label_pct} — {money(total)} USDT")
-            if info_buttons_added < 90:
-                buttons.append([InlineKeyboardButton(f"{label_date} · {label_pct} · {money(total)} USDT", callback_data=f"monthly_info_{date.replace('-', '')}")])
-                info_buttons_added += 1
-        lines.append(f"Σ Total porcentajes del mes: *{m['pct']:.2f}%*".replace(".", ","))
-        lines.append(f"💰 Total pagado del mes: *{money(m['total'])} USDT*")
-        lines.append("")
-    buttons.append([InlineKeyboardButton("⬅️ Panel" if is_admin(user_id) else "⬅️ Menú", callback_data="admin_home" if is_admin(user_id) else "user_home")])
-    await message.reply_text("\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(buttons))
+    month_key = sorted(months.keys())[-1]
+    item = months[month_key]
+    pct_total = f"{item['pct']:.2f}%".replace(".", ",")
+    text = (
+        "📅 *HISTÓRICO DE CUOTAS MENSUALES*\n\n"
+        f"🗓️ *{item['name']}*\n"
+        "Selecciona un día del calendario para ver el detalle del pago.\n\n"
+        f"Σ Total de porcentajes del mes: *{pct_total}*\n"
+        f"💰 Total pagado del mes: *{money(item['total'])} USDT*"
+    )
+    await message.reply_text(
+        text,
+        parse_mode="Markdown",
+        reply_markup=_monthly_calendar_markup(month_key, item, sorted(months.keys()), user_id),
+    )
 
 
 async def handle_text_panel_action(update, context, action):
@@ -5390,7 +5538,15 @@ async def backup_command(update, context):
 
 async def cancel_admin_restore(update, context):
     if is_admin(update.effective_user.id):
-        context.user_data.pop("await_restore_db",None); await update.message.reply_text("❌ Restauración cancelada.",reply_markup=admin_keyboard())
+        cancelled = False
+        if context.user_data.pop("await_sustainability_fund", None):
+            cancelled = True
+        if context.user_data.pop("await_restore_db", None):
+            cancelled = True
+        if cancelled:
+            await update.message.reply_text("❌ Acción cancelada. Ya puedes utilizar cualquier botón del panel.", reply_markup=admin_keyboard())
+        else:
+            await update.message.reply_text("ℹ️ No hay una captura de fondo o restauración activa para cancelar.", reply_markup=admin_keyboard())
 
 async def restore_database_document(update, context):
     if not private_only(update) or not is_admin(update.effective_user.id) or not context.user_data.get("await_restore_db"):
