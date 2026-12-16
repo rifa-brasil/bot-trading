@@ -260,6 +260,10 @@ def init_db():
         cur.execute("ALTER TABLE usuarios ADD COLUMN ganancias_disponibles REAL NOT NULL DEFAULT 0")
     except sqlite3.OperationalError:
         pass
+    try:
+        cur.execute("ALTER TABLE usuarios ADD COLUMN last_activity TEXT NOT NULL DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
     for column_sql in [
         "ALTER TABLE usuarios ADD COLUMN email TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE usuarios ADD COLUMN telefono TEXT NOT NULL DEFAULT ''",
@@ -840,18 +844,24 @@ def user_keyboard():
         ["🚀 Invertir Plan"],
         ["🔄 Reinvertir saldo", "💸 Retirar"],
         ["🤝 Referidos", "📜 Historial"],
+        ["📅 Cuotas Mensuales"],
         ["📘 Guia de Usuario del bot de Inversion", "🆘 Soporte"],
         ["ℹ️ Información"],
     ], resize_keyboard=True, is_persistent=True)
 
 
 def admin_keyboard():
+    conn = db()
+    deposited = conn.execute("SELECT COALESCE(SUM(total_depositado),0) s FROM usuarios").fetchone()["s"]
+    invested = conn.execute("SELECT COALESCE(SUM(capital),0) s FROM inversiones WHERE estado='activa'").fetchone()["s"]
+    conn.close()
     return ReplyKeyboardMarkup([
+        [f"📥 Depositado: {money(deposited)} USDT\n📈 Invertido: {money(invested)} USDT"],
         ["👥 Usuarios", "📥 Depósitos"],
         ["📤 Retiros", "📈 Inversiones"],
         ["💾 Crear respaldo", "♻️ Restaurar respaldo"],
         ["🔒 Bloquear bot", "🔓 Desbloquear bot"],
-        ["💰 Pago Diario", "📊 Cuotas Diarias"],
+        ["📊 Cuotas Diarias", "📅 Cuotas Mensuales"],
         ["📊 Sostenibilidad Económica"],
         ["📜 Historial General"],
         ["📊 Estado"],
@@ -914,8 +924,13 @@ async def send_user_guide(chat_id, context, registration_button=False):
 
 
 async def send_admin_menu(chat_id, context, text=None):
+    conn = db()
+    registered = conn.execute("SELECT COUNT(*) c FROM usuarios").fetchone()["c"]
+    active_recent = conn.execute("SELECT COUNT(*) c FROM usuarios WHERE last_activity >= ?", ((datetime.now(timezone.utc)-timedelta(minutes=5)).isoformat(),)).fetchone()["c"]
+    conn.close()
     if text is None:
-        text = "👑 *PANEL DE ADMINISTRACIÓN*\n\nSelecciona una opción:"
+        text = "👑 *PANEL DE ADMINISTRACIÓN*"
+    text += f"\n\n👥 Usuarios registrados: *{registered}*\n🟢 Activos recientes (últimos 5 min): *{active_recent}*\n_Actividad reciente aproximada; Telegram no ofrece un contador real de usuarios conectados._\n\nSelecciona una opción:"
     await context.bot.send_message(
         chat_id=chat_id, text=text, reply_markup=admin_keyboard(), parse_mode="Markdown"
     )
@@ -1982,13 +1997,41 @@ async def send_daily_quota_notifications(application, credited_by_user, rate_dec
     return sent
 
 
+def _quota_estimate_for_pct(pct):
+    report = sustainability_report((float(pct) / 100.0))
+    if not report:
+        return 0.0
+    return float(report.get("quota_base", 0.0)) * (float(pct) / 100.0)
+
+def _recent_quota_markers():
+    conn = db()
+    rows = conn.execute("SELECT fecha FROM pagos_diarios ORDER BY fecha DESC LIMIT 3").fetchall()
+    conn.close()
+    markers = {}
+    icons = ["🟢", "🔴", "🔵"]
+    for row, icon in zip(rows, icons):
+        markers[str(row["fecha"])] = icon
+    return markers
+
 def quota_keyboard():
     buttons=[]; row=[]
+    conn = db()
+    recent = conn.execute("SELECT fecha,total,cuota FROM pagos_diarios ORDER BY fecha DESC LIMIT 3").fetchall()
+    conn.close()
+    icons = ["🟢", "🔴", "🔵"]
+    for item, icon in zip(recent, icons):
+        pct_paid = float(item["cuota"] or 0) * 100.0
+        pct_label = f"{pct_paid:.2f}%".replace(".", ",")
+        short_date = str(item["fecha"])[8:10] + "/" + str(item["fecha"])[5:7]
+        buttons.append([InlineKeyboardButton(f"{icon} {short_date} · {pct_label} · {money(item['total'])} USDT", callback_data=f"monthly_info_{str(item['fecha']).replace('-', '')}")])
     for pct in DAILY_QUOTA_OPTIONS:
-        row.append(InlineKeyboardButton(DAILY_QUOTA_LABELS[pct], callback_data=f"quota_{int(round(pct*100))}"))
-        if len(row)==4:
+        estimate = _quota_estimate_for_pct(pct)
+        label = f"{DAILY_QUOTA_LABELS[pct]}\n{money(estimate)} USDT"
+        row.append(InlineKeyboardButton(label, callback_data=f"quota_{int(round(pct*100))}"))
+        if len(row)==3:
             buttons.append(row); row=[]
     if row: buttons.append(row)
+    buttons.append([InlineKeyboardButton("📅 Cuotas Mensuales", callback_data="monthly_quotas")])
     buttons.append([InlineKeyboardButton("⬅️ Panel", callback_data="admin_home")])
     return InlineKeyboardMarkup(buttons)
 
@@ -2322,12 +2365,15 @@ def sustainability_report(rate_decimal=None):
     fund_amount = float(fund['monto'] or 0)
     active_capital = float(active['capital'] or 0)
     rate = float(rate_decimal) if rate_decimal is not None else get_current_quota_decimal()
-    daily_payments = active_capital * rate
-    pending_amount = float(pending_wd or 0)
-    # Se descuentan únicamente los dos conceptos acordados: pagos diarios y retiros pendientes.
-    # La reserva nueva del 3% se separa aparte más abajo. Los bonos por referidos no se descuentan.
-    total_outgoing = pending_amount + daily_payments
     reserve_today = fund_amount * 0.03
+    quota_base = active_capital + fund_amount - reserve_today
+    # Estimación informativa global solicitada: (capital activo + fondo nuevo - reserva) × cuota.
+    estimated_quota_total = quota_base * rate
+    # Para la sostenibilidad operativa se conserva el cálculo real del mecanismo de crédito:
+    # cuota aplicada individualmente al capital de cada inversión activa.
+    actual_daily_payments = active_capital * rate
+    pending_amount = float(pending_wd or 0)
+    total_outgoing = pending_amount + actual_daily_payments
     previous_reserve = float(prior_reserve or 0)
     reserve_accumulated = previous_reserve + reserve_today
     # Las reservas de días anteriores ya se separaron; solo se resta la reserva nueva de hoy.
@@ -2374,8 +2420,8 @@ def sustainability_report(rate_decimal=None):
         status = '🟢 Cálculo actualizado.'
     return {
         'date': today, 'fund': fund_amount, 'active_count': int(active['c'] or 0),
-        'active_capital': active_capital, 'pending_wd': pending_amount,
-        'rate': rate, 'daily_cost': daily_payments,
+        'active_capital': active_capital, 'quota_base': quota_base, 'pending_wd': pending_amount,
+        'rate': rate, 'daily_cost': estimated_quota_total, 'actual_daily_cost': actual_daily_payments,
         'total_outgoing': total_outgoing, 'reserve_minimum': reserve_today,
         'previous_reserve_total': previous_reserve,
         'cumulative_reserve': reserve_accumulated,
@@ -2387,14 +2433,18 @@ def sustainability_report(rate_decimal=None):
 
 def sustainability_keyboard():
     buttons=[]; row=[]
+    report = sustainability_report()
     for pct in DAILY_QUOTA_OPTIONS:
-        row.append(InlineKeyboardButton(DAILY_QUOTA_LABELS[pct], callback_data=f"sustain_{int(round(pct*100)):02d}"))
-        if len(row)==4:
+        estimate = _quota_estimate_for_pct(pct) if report else 0.0
+        label = f"{DAILY_QUOTA_LABELS[pct]}\n{money(estimate)} USDT"
+        row.append(InlineKeyboardButton(label, callback_data=f"sustain_{int(round(pct*100)):02d}"))
+        if len(row)==3:
             buttons.append(row); row=[]
     if row: buttons.append(row)
     buttons.append([InlineKeyboardButton("✏️ Actualizar fondo de hoy", callback_data="sustain_enter_fund")])
     buttons.append([InlineKeyboardButton("⬅️ Panel", callback_data="admin_home")])
     return InlineKeyboardMarkup(buttons)
+
 
 
 async def show_sustainability_panel(query, rate_decimal=None):
@@ -2415,6 +2465,7 @@ async def show_sustainability_panel(query, rate_decimal=None):
         f"📅 Fecha: *{report['date']}*",
         f"💼 Total introducido por el administrador: *{money(report['fund'])} USDT*",
         f"📈 Total invertido en planes activos: *{money(report['active_capital'])} USDT*",
+        f"🧮 Base estimada de cuotas (capital + fondo − reserva): *{money(report['quota_base'])} USDT*",
     ]
     if report['capital_shortfall'] > 0.005:
         lines.append(f"🚨 *Déficit frente al capital activo: -{money(report['capital_shortfall'])} USDT*")
@@ -3364,7 +3415,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user_id = query.from_user.id
+    if not is_admin(user_id):
+        conn = db()
+        conn.execute("UPDATE usuarios SET last_activity=? WHERE telegram_id=?", (now_iso(), user_id))
+        conn.commit(); conn.close()
     data = query.data or ""
+
+    if data == "monthly_quotas":
+        await send_monthly_quotas(query.message, user_id)
+        return
+    if data.startswith("monthly_info_"):
+        return
 
     # La guía y el botón de registro deben funcionar antes de completar el registro,
     # especialmente para usuarios nuevos que llegaron mediante un referido.
@@ -3519,9 +3580,29 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text, parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔎 Ver pendientes", callback_data="admin_deposits_pending")],
+                [InlineKeyboardButton("📊 Histórico / Estadística Excel", callback_data="admin_deposits_excel")],
                 [InlineKeyboardButton("⬅️ Panel", callback_data="admin_home")]
             ])
         )
+        return
+
+    if data == "admin_deposits_excel":
+        if not is_admin(user_id):
+            await query.answer("⛔ No autorizado.", show_alert=True); return
+        conn = db()
+        rows = conn.execute("""SELECT u.nombre, u.telegram_id, COALESCE(SUM(CASE WHEN d.estado='aprobado' THEN d.monto ELSE 0 END),0) total
+                              FROM usuarios u LEFT JOIN depositos d ON d.telegram_id=u.telegram_id
+                              GROUP BY u.telegram_id,u.nombre ORDER BY total DESC,u.nombre ASC""").fetchall()
+        conn.close()
+        wb = Workbook(); ws = wb.active; ws.title = "Depósitos por usuario"
+        ws.append(["Nombre", "ID Telegram", "Total depositado aprobado (USDT)"])
+        for r in rows:
+            ws.append([r["nombre"] or "Sin nombre", r["telegram_id"], float(r["total"] or 0)])
+        ws.freeze_panes = "A2"; ws.auto_filter.ref = ws.dimensions
+        ws.column_dimensions["A"].width = 30; ws.column_dimensions["B"].width = 18; ws.column_dimensions["C"].width = 34
+        output = BytesIO(); wb.save(output); output.seek(0)
+        await context.bot.send_document(chat_id=user_id, document=InputFile(output, filename=f"historico_depositos_{local_today_str()}.xlsx"), caption="📊 Histórico de depósitos externos aprobados por usuario. No incluye ganancias reinvertidas ni capital de inversión.")
+        await query.answer("Excel generado y enviado.")
         return
 
     if data == "admin_deposits_pending":
@@ -4256,6 +4337,10 @@ async def private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if await maintenance_guard(update):
         return
+    if update.effective_user and not is_admin(update.effective_user.id):
+        conn = db()
+        conn.execute("UPDATE usuarios SET last_activity=? WHERE telegram_id=?", (now_iso(), update.effective_user.id))
+        conn.commit(); conn.close()
     text = (update.message.text or "").strip()
     if not text:
         return
@@ -4482,7 +4567,7 @@ async def private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📤 Retiros": "admin_withdrawals", "📈 Inversiones": "admin_investments",
         "💾 Crear respaldo": "admin_backup", "♻️ Restaurar respaldo": "admin_restore",
         "🔒 Bloquear bot": "admin_lock", "🔓 Desbloquear bot": "admin_unlock",
-        "💰 Pago Diario": "admin_profit", "📊 Cuotas Diarias": "admin_quotas", "📊 Sostenibilidad Económica": "admin_sustainability", "📜 Historial General": "admin_history_general",
+        "📊 Cuotas Diarias": "admin_quotas", "📅 Cuotas Mensuales": "monthly_quotas", "📊 Sostenibilidad Económica": "admin_sustainability", "📜 Historial General": "admin_history_general",
         # Compatibilidad con un teclado antiguo que Telegram pudiera conservar temporalmente.
         "📊 Ganancias Diarias": "admin_history_general",
         "📊 Estado": "admin_status",
@@ -4494,10 +4579,14 @@ async def private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "ℹ️ Información": "user_info", "💰 Planes de Inversión": "user_plans",
         "🚀 Invertir Plan": "user_invest_available",
         "🔄 Reinvertir saldo": "user_reinvest",
-        "🆘 Soporte": "user_support",
+        "🆘 Soporte": "user_support", "📅 Cuotas Mensuales": "monthly_quotas",
         "📘 Guia de Usuario del bot de Inversion": "user_guide",
         # Compatibilidad temporal con un teclado antiguo.
     }
+
+    if is_admin(update.effective_user.id) and text.startswith("📥 Depositado:"):
+        await handle_text_panel_action(update, context, "admin_users")
+        return
 
     # El teclado inferior funciona como panel fijo.
     if is_admin(update.effective_user.id) and text in admin_actions:
@@ -4640,6 +4729,50 @@ async def private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
 
+async def send_monthly_quotas(message, user_id):
+    if not is_admin(user_id) and not get_user(user_id):
+        await message.reply_text("Primero debes completar tu registro.")
+        return
+    conn = db()
+    rows = conn.execute("SELECT fecha,total,inversiones,cuota FROM pagos_diarios ORDER BY fecha DESC").fetchall()
+    conn.close()
+    if not rows:
+        await message.reply_text("📅 Aún no hay cuotas diarias registradas.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver", callback_data="admin_home" if is_admin(user_id) else "user_home")]]))
+        return
+    months = {}
+    for r in rows:
+        try:
+            dt = datetime.strptime(str(r["fecha"]), "%Y-%m-%d")
+            key = dt.strftime("%Y-%m")
+            month_names = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+            month_name = f"{month_names[dt.month - 1].capitalize()} {dt.year}"
+        except Exception:
+            continue
+        months.setdefault(key, {"name": month_name, "rows": [], "pct": 0.0, "total": 0.0})
+        pct = float(r["cuota"] or 0) * 100.0
+        months[key]["rows"].append((str(r["fecha"]), pct, float(r["total"] or 0)))
+        months[key]["pct"] += pct
+        months[key]["total"] += float(r["total"] or 0)
+    buttons = []
+    info_buttons_added = 0
+    lines = ["📅 *HISTÓRICO DE CUOTAS MENSUALES*", ""]
+    for key in sorted(months.keys(), reverse=True):
+        m = months[key]
+        lines.append(f"🗓️ *{m['name']}*")
+        for date, pct, total in m["rows"]:
+            label_date = date[8:10] + "/" + date[5:7]
+            label_pct = f"{pct:.2f}%".replace(".", ",")
+            lines.append(f"• {label_date} — {label_pct} — {money(total)} USDT")
+            if info_buttons_added < 90:
+                buttons.append([InlineKeyboardButton(f"{label_date} · {label_pct} · {money(total)} USDT", callback_data=f"monthly_info_{date.replace('-', '')}")])
+                info_buttons_added += 1
+        lines.append(f"Σ Total porcentajes del mes: *{m['pct']:.2f}%*".replace(".", ","))
+        lines.append(f"💰 Total pagado del mes: *{money(m['total'])} USDT*")
+        lines.append("")
+    buttons.append([InlineKeyboardButton("⬅️ Panel" if is_admin(user_id) else "⬅️ Menú", callback_data="admin_home" if is_admin(user_id) else "user_home")])
+    await message.reply_text("\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(buttons))
+
+
 async def handle_text_panel_action(update, context, action):
     if action == "admin_sustainability":
         class _SustainabilityTextQuery:
@@ -4686,7 +4819,10 @@ async def handle_text_panel_action(update, context, action):
             f"✅ Aprobados: *{ac}* — *{money(aa)} USDT*\n"
             f"⏳ Pendientes: *{pc}* — *{money(pa)} USDT*\n"
             f"❌ Rechazados: *{rc}* — *{money(ra)} USDT*",
-            parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Panel", callback_data="admin_home")]])
+            parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📊 Histórico / Estadística Excel", callback_data="admin_deposits_excel")],
+                [InlineKeyboardButton("⬅️ Panel", callback_data="admin_home")]
+            ])
         )
         return
 
@@ -4780,18 +4916,15 @@ async def handle_text_panel_action(update, context, action):
         return
 
     if action == "admin_quotas":
-        buttons=[]; row=[]
-        for rate in DAILY_QUOTA_OPTIONS:
-            row.append(InlineKeyboardButton(DAILY_QUOTA_LABELS[rate], callback_data=f"quota_{int(round(rate*100)):02d}"))
-            if len(row)==4:
-                buttons.append(row); row=[]
-        if row: buttons.append(row)
-        current=get_current_quota_decimal()
-        await update.message.reply_text(
-            "📊 *CUOTAS DIARIAS*\n\n"
-            "Selecciona la cuota que vas a pagar hoy. Se acreditará a todas las inversiones activas y se enviará la imagen correspondiente.\n\n"
-            f"Cuota actual: *{quota_label(current) if current else 'No seleccionada'}*",
-            parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(buttons))
+        class _QuotaTextQuery:
+            def __init__(self, message, user): self.message=message; self.from_user=user
+            async def edit_message_text(self, *args, **kwargs): return await update.message.reply_text(*args, **kwargs)
+            async def answer(self, *args, **kwargs): return None
+        await show_daily_quotas(_QuotaTextQuery(update.message, update.effective_user))
+        return
+
+    if action == "monthly_quotas":
+        await send_monthly_quotas(update.message, update.effective_user.id)
         return
 
     if action == "admin_restore":
