@@ -3567,7 +3567,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not payment:
             await query.answer("No hay un pago registrado para ese día.", show_alert=True)
             return
-        pct = float(payment["cuota"] or 0) * 100.0
+        paid_total = float(payment["total"] or 0)
+        # No mostrar una cuota aplicada cuando no se acreditó ningún USDT.
+        pct = float(payment["cuota"] or 0) * 100.0 if paid_total > 0 else 0.0
         await query.answer()
         await query.message.reply_text(
             "📅 *DETALLE DE CUOTA DIARIA*\n\n"
@@ -4944,8 +4946,11 @@ def _monthly_rows_by_month():
         month_names = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
         month_name = f"{month_names[dt.month - 1].capitalize()} {dt.year}"
         entry = months.setdefault(key, {"year": dt.year, "month": dt.month, "name": month_name, "days": {}, "pct": 0.0, "total": 0.0})
-        pct = float(row["cuota"] or 0) * 100.0
         total = float(row["total"] or 0)
+        # Una cuota solo cuenta como aplicada en el histórico si hubo dinero
+        # realmente acreditado. Si el total del día fue 0,00 USDT, el porcentaje
+        # mostrado debe ser 0,00%, aunque la cuota seleccionada haya sido 0,25%.
+        pct = float(row["cuota"] or 0) * 100.0 if total > 0 else 0.0
         entry["days"][dt.day] = {"date": dt.strftime("%Y-%m-%d"), "pct": pct, "total": total, "investments": int(row["inversiones"] or 0)}
         entry["pct"] += pct
         entry["total"] += total
