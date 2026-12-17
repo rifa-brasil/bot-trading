@@ -4998,30 +4998,33 @@ def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id, hig
     rows = [[_inline_button_with_style(
         month_data["name"].upper(), callback_data="monthly_noop", style="primary"
     )]]
+    # Calendario laboral: únicamente lunes a viernes, en cinco columnas.
     rows.append([InlineKeyboardButton(label, callback_data="monthly_noop")
-                 for label in ("Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom")])
+                 for label in ("Lun", "Mar", "Mié", "Jue", "Vie")])
     for week in calendar.monthcalendar(year, month):
         row = []
-        for weekday, day in enumerate(week):
+        # calendar.monthcalendar ya ordena de lunes a domingo; se omiten sábado y domingo.
+        for weekday, day in enumerate(week[:5]):
             if day == 0:
-                row.append(InlineKeyboardButton(" ", callback_data="monthly_noop"))
+                row.append(InlineKeyboardButton("　", callback_data="monthly_noop"))
                 continue
             callback = f"monthly_info_{year:04d}{month:02d}{day:02d}"
             info = month_data["days"].get(day)
             if day == detail_day and info:
-                amount = money(info["total"])
-                label = f"{amount} USDT"
+                # En la segunda pulsación se muestra solamente el importe.
+                label = f"{money(info['total'])} USDT"
                 style = "danger"
             elif day == highlighted_day and info:
-                pct = f"{float(info['pct']):.2f}".replace(".", ",")
-                label = f"{pct}%"
+                # En la primera pulsación se muestra solamente el porcentaje.
+                label = f"{float(info['pct']):.2f}".replace(".", ",") + "%"
                 style = "success"
             else:
                 label = str(day)
-                # weekday: azul; sábado y domingo: rojo
-                style = "danger" if weekday >= 5 else "primary"
+                style = "primary"
             row.append(_inline_button_with_style(label, callback, style=style))
-        rows.append(row)
+        # No añadir filas vacías al final del mes.
+        if any(day != 0 for day in week[:5]):
+            rows.append(row)
 
     monthly_total = money(month_data["total"])
     monthly_pct = f"{month_data['pct']:.2f}".replace(".", ",")
@@ -5074,7 +5077,7 @@ async def show_monthly_calendar(query, user_id, year, month):
     text = (
         "📅 *HISTÓRICO DE CUOTAS MENSUALES*\n\n"
         f"🗓️ *{item['name']}*\n"
-        "Selecciona un día del calendario para ver el detalle del pago.\n\n"
+        "Se muestran los días laborables (lunes a viernes). Toca un día para ver la cuota y vuelve a tocarlo para ver el importe.\n\n"
         f"Σ Total de porcentajes del mes: *{pct_total}*\n"
         f"💰 Total pagado del mes: *{money(item['total'])} USDT*"
     )
@@ -5102,7 +5105,7 @@ async def send_monthly_quotas(message, user_id):
     text = (
         "📅 *HISTÓRICO DE CUOTAS MENSUALES*\n\n"
         f"🗓️ *{item['name']}*\n"
-        "Selecciona un día del calendario para ver el detalle del pago.\n\n"
+        "Se muestran los días laborables (lunes a viernes). Toca un día para ver la cuota y vuelve a tocarlo para ver el importe.\n\n"
         f"Σ Total de porcentajes del mes: *{pct_total}*\n"
         f"💰 Total pagado del mes: *{money(item['total'])} USDT*"
     )
