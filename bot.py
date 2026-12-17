@@ -3535,6 +3535,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("monthly_month_"):
         monthly_state_key = f"{query.message.chat_id}:{query.message.message_id}"
         context.application.bot_data.setdefault("_monthly_preview_active", {}).pop(monthly_state_key, None)
+        context.application.bot_data.setdefault("_monthly_day_selection", {}).pop(monthly_state_key, None)
         try:
             month_key = data.rsplit("_", 1)[1]
             year, month = int(month_key[:4]), int(month_key[4:6])
@@ -3547,7 +3548,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         date_key = data.replace("monthly_info_", "", 1)
         try:
             date_value = datetime.strptime(date_key, "%Y%m%d")
-            date_iso = date_value.strftime("%Y-%m-%d")
         except ValueError:
             await query.answer("Fecha inválida.", show_alert=True)
             return
@@ -3557,32 +3557,30 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not month_data or date_value.day not in month_data["days"]:
             await query.answer("No hay un pago registrado para ese día.", show_alert=True)
             return
-        day_info = month_data["days"][date_value.day]
-        pct_text = f"{float(day_info['pct']):.2f}".replace(".", ",")
-        amount_text = money(day_info["total"])
-        # Mostrar el detalle inmediatamente en una ventana emergente de Telegram.
-        # Además, el botón del día queda resaltado en verde durante 10 segundos.
-        await query.answer(
-            f"Cuota pagada: {pct_text}% | Importe: {amount_text} USDT",
-            show_alert=True,
-        )
+
+        # Dos toques sobre el mismo día: primero porcentaje en verde;
+        # segundo toque, importe en otro color.
         monthly_state_key = f"{query.message.chat_id}:{query.message.message_id}"
-        monthly_token = str(datetime.now().timestamp())
-        context.application.bot_data.setdefault("_monthly_preview_active", {})[monthly_state_key] = monthly_token
+        states = context.application.bot_data.setdefault("_monthly_day_selection", {})
+        selected = states.get(monthly_state_key)
+        if selected == date_key:
+            detail_day = date_value.day
+            highlighted_day = date_value.day
+            states.pop(monthly_state_key, None)
+            await query.answer("Importe de la cuota pagada.")
+        else:
+            states[monthly_state_key] = date_key
+            highlighted_day = date_value.day
+            detail_day = None
+            pct_text = f"{float(month_data['days'][date_value.day]['pct']):.2f}".replace(".", ",")
+            await query.answer(f"Cuota pagada: {pct_text}%")
+
         await query.edit_message_reply_markup(
             reply_markup=_monthly_calendar_markup(
                 month_key, month_data, sorted(months.keys()), user_id,
-                highlighted_day=date_value.day,
+                highlighted_day=highlighted_day, detail_day=detail_day,
             )
         )
-        if query.message:
-            context.application.create_task(
-                _restore_monthly_day_button(
-                    context.bot, query.message.chat_id, query.message.message_id,
-                    month_key, user_id, context.application, monthly_token,
-                ),
-                name=f"restore-monthly-day-{query.message.chat_id}-{query.message.message_id}-{date_key}",
-            )
         return
 
     # La guía y el botón de registro deben funcionar antes de completar el registro,
@@ -4982,7 +4980,7 @@ def _monthly_rows_by_month():
     return months
 
 
-def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id, highlighted_day=None):
+def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id, highlighted_day=None, detail_day=None):
     year, month = month_data["year"], month_data["month"]
     rows = [[_inline_button_with_style(
         month_data["name"].upper(), callback_data="monthly_noop", style="primary"
@@ -4997,11 +4995,13 @@ def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id, hig
                 continue
             callback = f"monthly_info_{year:04d}{month:02d}{day:02d}"
             info = month_data["days"].get(day)
-            if day == highlighted_day and info:
-                pct = f"{float(info['pct']):.2f}".replace(".", ",")
+            if day == detail_day and info:
                 amount = money(info["total"])
-                # Formato compacto y legible dentro del límite de texto de Telegram.
-                label = f"{day} | {pct}% | {amount} USDT"
+                label = f"{day} | {amount} USDT"
+                style = "danger"
+            elif day == highlighted_day and info:
+                pct = f"{float(info['pct']):.2f}".replace(".", ",")
+                label = f"{day} | {pct}%"
                 style = "success"
             else:
                 label = str(day)
