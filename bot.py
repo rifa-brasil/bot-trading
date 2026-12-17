@@ -2497,20 +2497,38 @@ def sustainability_report(rate_decimal=None):
         'recommended_rate': recommended_rate, 'status': status,
     }
 
-def sustainability_keyboard():
+def sustainability_keyboard(selected_pct=None, selected_amount=None):
+    """Muestra solo porcentajes; al seleccionar, previsualiza el importe en verde."""
     buttons = []
-    report = sustainability_report()
+    selected_pct = None if selected_pct is None else round(float(selected_pct), 2)
     options = list(DAILY_QUOTA_OPTIONS)
     for start in range(0, len(options), 3):
         row = []
         for pct in options[start:start + 3]:
-            estimate = _quota_estimate_for_pct(pct) if report else 0.0
-            label = f"{DAILY_QUOTA_LABELS[pct]}\n{money(estimate)} USDT"
-            row.append(InlineKeyboardButton(label, callback_data=f"sustain_{int(round(pct*100)):02d}"))
+            selected = selected_pct is not None and round(float(pct), 2) == selected_pct
+            label = f"{money(selected_amount or 0)} USDT" if selected else DAILY_QUOTA_LABELS[pct]
+            row.append(_inline_button_with_style(
+                label, f"sustain_{int(round(pct*100)):02d}", "success" if selected else None
+            ))
         buttons.append(row)
     buttons.append([InlineKeyboardButton("✏️ Actualizar fondo de hoy", callback_data="sustain_enter_fund")])
     buttons.append([InlineKeyboardButton("⬅️ Panel", callback_data="admin_home")])
     return InlineKeyboardMarkup(buttons)
+
+
+async def _restore_sustainability_keyboard(bot, chat_id, message_id, application=None, token=None):
+    await asyncio.sleep(10)
+    key = f"{chat_id}:{message_id}"
+    active = application.bot_data.get("_sustain_preview_active", {}) if application else {}
+    if token is not None and active.get(key) != token:
+        return
+    active.pop(key, None)
+    try:
+        await bot.edit_message_reply_markup(
+            chat_id=chat_id, message_id=message_id, reply_markup=sustainability_keyboard()
+        )
+    except Exception as exc:
+        print(f"⚠️ No se pudo restaurar el teclado de sostenibilidad: {exc}")
 
 
 
@@ -3915,7 +3933,22 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("Cuota inválida.", show_alert=True); return
         if rate_decimal not in [round(x/100.0, 6) for x in DAILY_QUOTA_OPTIONS]:
             await query.answer("Cuota no disponible.", show_alert=True); return
-        await show_sustainability_panel(query, rate_decimal)
+        # Igual que en Cuotas Diarias: el primer toque muestra el importe calculado
+        # en verde durante 10 segundos; después el botón vuelve al porcentaje.
+        estimate = _quota_estimate_for_pct(rate_decimal * 100.0)
+        preview_key = f"{query.message.chat_id}:{query.message.message_id}"
+        preview_token = uuid.uuid4().hex
+        context.application.bot_data.setdefault("_sustain_preview_active", {})[preview_key] = preview_token
+        await query.answer(f"Importe calculado: {money(estimate)} USDT")
+        await query.edit_message_reply_markup(
+            reply_markup=sustainability_keyboard(rate_decimal * 100.0, estimate)
+        )
+        context.application.create_task(
+            _restore_sustainability_keyboard(
+                context.application.bot, query.message.chat_id, query.message.message_id,
+                application=context.application, token=preview_token,
+            )
+        )
         return
 
     if data == "admin_quotas":
