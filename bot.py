@@ -3557,7 +3557,15 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not month_data or date_value.day not in month_data["days"]:
             await query.answer("No hay un pago registrado para ese día.", show_alert=True)
             return
-        await query.answer("Detalle del día resaltado durante 10 segundos.")
+        day_info = month_data["days"][date_value.day]
+        pct_text = f"{float(day_info['pct']):.2f}".replace(".", ",")
+        amount_text = money(day_info["total"])
+        # Mostrar el detalle inmediatamente en una ventana emergente de Telegram.
+        # Además, el botón del día queda resaltado en verde durante 10 segundos.
+        await query.answer(
+            f"Cuota pagada: {pct_text}% | Importe: {amount_text} USDT",
+            show_alert=True,
+        )
         monthly_state_key = f"{query.message.chat_id}:{query.message.message_id}"
         monthly_token = str(datetime.now().timestamp())
         context.application.bot_data.setdefault("_monthly_preview_active", {})[monthly_state_key] = monthly_token
@@ -4992,7 +5000,8 @@ def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id, hig
             if day == highlighted_day and info:
                 pct = f"{float(info['pct']):.2f}".replace(".", ",")
                 amount = money(info["total"])
-                label = f"{day}\n{pct}%\n({amount} USDT)"
+                # Formato compacto y legible dentro del límite de texto de Telegram.
+                label = f"{day} | {pct}% | {amount} USDT"
                 style = "success"
             else:
                 label = str(day)
