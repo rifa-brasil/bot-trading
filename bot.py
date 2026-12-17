@@ -2036,8 +2036,8 @@ def _recent_quota_styles():
     return styles
 
 
-def quota_keyboard(selected_pct=None, selected_amount=None):
-    # Por defecto, cada botón muestra únicamente el porcentaje.
+def quota_keyboard(selected_pct=None, selected_amount=None, selected_callback=None):
+    """Teclado limpio: porcentajes normales o una previsualización temporal."""
     buttons = []
     selected_pct = None if selected_pct is None else round(float(selected_pct), 2)
     options = list(DAILY_QUOTA_OPTIONS)
@@ -2046,8 +2046,9 @@ def quota_keyboard(selected_pct=None, selected_amount=None):
         for pct in options[start:start + 3]:
             selected = selected_pct is not None and round(float(pct), 2) == selected_pct
             label = f"{money(selected_amount or 0)} USDT" if selected else DAILY_QUOTA_LABELS[pct]
+            callback = selected_callback if selected and selected_callback else f"quota_{int(round(pct*100))}"
             row.append(_inline_button_with_style(
-                label, f"quota_{int(round(pct*100))}", "success" if selected else None
+                label, callback, "success" if selected else None
             ))
         buttons.append(row)
     buttons.append([InlineKeyboardButton("📅 Cuotas Mensuales", callback_data="monthly_quotas")])
@@ -2055,8 +2056,13 @@ def quota_keyboard(selected_pct=None, selected_amount=None):
     return InlineKeyboardMarkup(buttons)
 
 
-async def _restore_daily_quota_keyboard(bot, chat_id, message_id):
+async def _restore_daily_quota_keyboard(bot, chat_id, message_id, application=None, token=None):
     await asyncio.sleep(10)
+    key = f"{chat_id}:{message_id}"
+    active = (application.bot_data.get("_quota_preview_active", {}) if application else {})
+    if token is not None and active.get(key) != token:
+        return
+    active.pop(key, None)
     try:
         await bot.edit_message_reply_markup(
             chat_id=chat_id, message_id=message_id, reply_markup=quota_keyboard()
@@ -2065,25 +2071,37 @@ async def _restore_daily_quota_keyboard(bot, chat_id, message_id):
         print(f"⚠️ No se pudo restaurar el teclado de cuotas: {exc}")
 
 
-def quota_confirmation_keyboard(selected_pct=None, selected_amount=None, confirm_pct=None):
-    """Teclado de previsualización: conserva confirmar/cancelar aunque el verde expire."""
-    base = quota_keyboard(selected_pct, selected_amount)
-    rows = list(base.inline_keyboard)
-    confirm_pct = selected_pct if confirm_pct is None else confirm_pct
-    rows.append([InlineKeyboardButton("✅ Confirmar y enviar cuota", callback_data=f"confirmquota_{int(round(float(confirm_pct or 0)*100))}")])
-    rows.append([InlineKeyboardButton("❌ Cancelar", callback_data="cancel_quota_preview")])
-    return InlineKeyboardMarkup(rows)
+def quota_final_confirmation_keyboard(rate_decimal):
+    code = int(round(float(rate_decimal) * 10000))
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Confirmar y enviar cuota", callback_data=f"confirmquota_{code}")],
+        [InlineKeyboardButton("❌ Cancelar", callback_data="cancel_quota_preview")],
+    ])
 
 
-async def _restore_quota_preview_keyboard(bot, chat_id, message_id, confirm_pct):
-    await asyncio.sleep(10)
+def _estimated_daily_payout(rate_decimal):
+    """Calcula el pago estimado con la misma regla de límite por objetivo que el pago real."""
+    conn = db()
     try:
-        await bot.edit_message_reply_markup(
-            chat_id=chat_id, message_id=message_id,
-            reply_markup=quota_confirmation_keyboard(confirm_pct=confirm_pct)
-        )
-    except Exception as exc:
-        print(f"⚠️ No se pudo restaurar el teclado de confirmación de cuota: {exc}")
+        rows = conn.execute(
+            "SELECT capital, ganancia_acumulada, multiplicador_objetivo "
+            "FROM inversiones WHERE estado='activa'"
+        ).fetchall()
+    finally:
+        conn.close()
+    total = 0.0
+    count = 0
+    for row in rows:
+        capital = float(row["capital"] or 0)
+        accumulated = float(row["ganancia_acumulada"] or 0)
+        target = max(0.0, capital * (float(row["multiplicador_objetivo"] or 1) - 1.0))
+        remaining = max(0.0, target - accumulated)
+        amount = min(capital * float(rate_decimal), remaining)
+        if amount > 0:
+            total += amount
+            count += 1
+    return total, count
+
 
 def _quota_from_movement_description(desc):
     m = re.search(r"Cuota diaria\s+([0-9]+(?:,[0-9]+)?)%", desc or "")
@@ -2533,98 +2551,80 @@ async def show_sustainability_panel(query, rate_decimal=None):
 
 async def show_daily_quotas(query):
     current = get_current_quota_decimal()
-    if get_today_wallet_fund() is None:
-        await query.edit_message_text(
-            "⚠️ *FALTA REGISTRAR EL FONDO DE HOY*\n\n"
-            f"Antes de seleccionar la cuota diaria, el administrador debe registrar el saldo real de la billetera externa correspondiente a *{local_today_str()}*.\n\n"
-            "Después podrás consultar la sostenibilidad estimada desde el apartado *📊 Sostenibilidad Económica*.",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✏️ Introducir fondo de hoy", callback_data="sustain_enter_fund")], [InlineKeyboardButton("📊 Sostenibilidad Económica", callback_data="admin_sustainability")], [InlineKeyboardButton("⬅️ Panel", callback_data="admin_home")]])
-        )
-        return
+    # Abrir esta pantalla no depende del registro del fondo de sostenibilidad.
+    # El teclado siempre se reconstruye limpio, sin importes ni selecciones anteriores.
     await query.edit_message_text(
         "📊 *CUOTAS DIARIAS*\n\n"
         f"Cuota configurada actualmente: *{quota_label(current) if current else 'Sin seleccionar'}*\n\n"
-        "Selecciona una cuota para acreditar hoy las ganancias de todas las inversiones activas.\n"
-        "⚠️ La cuota se interpreta como porcentaje: 0,30 = 0,30%, no 30%.\n"
-        "Cada usuario que reciba una acreditación recibirá la imagen correspondiente a la cuota seleccionada.\n\n"
-        "No se puede ejecutar dos veces la acreditación del mismo día.",
+        "Selecciona una cuota para consultar el importe estimado.\n"
+        "Al tocar una cuota, el importe aparecerá en verde durante 10 segundos. "
+        "Si vuelves a tocar ese botón verde antes de que desaparezca, podrás confirmar o cancelar la acreditación.\n\n"
+        "La acreditación no se ejecuta hasta que pulses Confirmar.",
         parse_mode="Markdown", reply_markup=quota_keyboard())
 
 
 async def process_quota_callback(query, context, rate_decimal):
-    """Primero calcula y solicita confirmación; nunca acredita al seleccionar."""
+    """Primer toque: solo previsualiza importe. Segundo toque verde: pide confirmación."""
     if not is_admin(query.from_user.id):
         await query.answer("⛔ No autorizado.", show_alert=True)
-        return
-    if get_today_wallet_fund() is None:
-        await query.answer("Primero debes registrar el fondo real de la billetera de hoy.", show_alert=True)
-        await show_daily_quotas(query)
         return
     if rate_decimal not in [round(x/100.0, 6) for x in DAILY_QUOTA_OPTIONS]:
         await query.answer("Cuota no disponible.", show_alert=True)
         return
-    report = sustainability_report(rate_decimal)
-    if report is None:
-        await query.answer("Primero debes registrar el fondo real de la billetera de hoy.", show_alert=True)
-        await show_daily_quotas(query)
-        return
-    if float(report["fund"]) <= 0:
-        await query.answer("El fondo debe ser mayor que cero.", show_alert=True)
-        await show_daily_quotas(query)
-        return
-    if float(report["active_capital"]) > 0 and float(report["available_after"]) < float(report["reserve_minimum"]) - 1e-9:
-        recommended = report["recommended_rate"]
-        rec_text = quota_label(recommended) if recommended else "ninguna de las cuotas disponibles"
-        await query.answer(
-            f"Cuota bloqueada: no conserva el 3% de reserva. Cuota máxima recomendada: {rec_text}.",
-            show_alert=True
-        )
-        await show_sustainability_panel(query, rate_decimal)
-        return
 
-    due = float(report["daily_cost"])
-    await query.answer("Importe calculado. Revisa antes de confirmar.")
-    await query.edit_message_text(
-        "🧾 *CONFIRMAR CUOTA DIARIA*\n\n"
-        f"📊 Cuota seleccionada: *{quota_label(rate_decimal)}*\n"
-        f"📈 Capital activo considerado: *{money(report['active_capital'])} USDT*\n"
-        f"💵 *Importe estimado a acreditar: {money(due)} USDT*\n\n"
-        "El importe aparece resaltado en verde durante 10 segundos.\n"
-        "⚠️ Todavía *NO se ha realizado ningún pago ni cambiado ningún saldo*.\n\n"
-        "Pulsa *Confirmar y enviar cuota* únicamente cuando quieras ejecutar la acreditación.",
-        parse_mode="Markdown",
-        reply_markup=quota_confirmation_keyboard(
-            round(float(rate_decimal) * 100.0, 2), due
+    due, eligible = _estimated_daily_payout(rate_decimal)
+    pct = round(float(rate_decimal) * 100.0, 2)
+    code = int(round(float(rate_decimal) * 10000))
+    await query.answer(f"Importe estimado: {money(due)} USDT")
+    preview_key = f"{query.message.chat_id}:{query.message.message_id}"
+    preview_token = str(datetime.now().timestamp())
+    context.application.bot_data.setdefault("_quota_preview_active", {})[preview_key] = preview_token
+    await query.edit_message_reply_markup(
+        reply_markup=quota_keyboard(
+            pct, due, selected_callback=f"quota_confirm_preview_{code}"
         )
     )
     if query.message:
         context.application.create_task(
-            _restore_quota_preview_keyboard(
+            _restore_daily_quota_keyboard(
                 context.bot, query.message.chat_id, query.message.message_id,
-                round(float(rate_decimal) * 100.0, 2)
+                context.application, preview_token
             ),
-            name=f"quota-preview-{query.message.chat_id}-{query.message.message_id}",
+            name=f"restore-quota-preview-{query.message.chat_id}-{query.message.message_id}",
         )
 
 
-async def execute_quota_callback(query, context, rate_decimal):
-    if get_today_wallet_fund() is None:
-        await query.answer("Primero debes registrar el fondo real de la billetera de hoy.", show_alert=True)
-        await show_daily_quotas(query)
+async def request_quota_confirmation(query, rate_decimal, context=None):
+    if not is_admin(query.from_user.id):
+        await query.answer("⛔ No autorizado.", show_alert=True)
         return
+    due, eligible = _estimated_daily_payout(rate_decimal)
+    if context is not None and query.message:
+        key = f"{query.message.chat_id}:{query.message.message_id}"
+        context.application.bot_data.setdefault("_quota_preview_active", {}).pop(key, None)
+    await query.answer()
+    await query.edit_message_text(
+        "⚠️ *CONFIRMAR ACREDITACIÓN DIARIA*\n\n"
+        f"📊 Cuota: *{quota_label(rate_decimal)}*\n"
+        f"👥 Inversiones que recibirían acreditación: *{eligible}*\n"
+        f"💰 Importe estimado total: *{money(due)} USDT*\n\n"
+        "¿Deseas proceder con la acreditación? No se modificará ningún saldo hasta confirmar.",
+        parse_mode="Markdown",
+        reply_markup=quota_final_confirmation_keyboard(rate_decimal),
+    )
+
+
+async def execute_quota_callback(query, context, rate_decimal):
     if rate_decimal not in [round(x/100.0, 6) for x in DAILY_QUOTA_OPTIONS]:
         await query.answer("Cuota no disponible.", show_alert=True); return
-    report = sustainability_report(rate_decimal)
-    if report is None:
-        await query.answer("Primero debes registrar el fondo real de la billetera de hoy.", show_alert=True)
+    # Si existe fondo registrado, se conserva la validación del 3% de reserva.
+    # Si aún no se registró, la acreditación no queda bloqueada por ese módulo.
+    report = sustainability_report(rate_decimal) if get_today_wallet_fund() is not None else None
+    if report is not None and float(report["fund"]) <= 0:
+        await query.answer("El fondo registrado debe ser mayor que cero.", show_alert=True)
         await show_daily_quotas(query)
         return
-    if float(report["fund"]) <= 0:
-        await query.answer("El fondo debe ser mayor que cero.", show_alert=True)
-        await show_daily_quotas(query)
-        return
-    if float(report["active_capital"]) > 0 and float(report["available_after"]) < float(report["reserve_minimum"]) - 1e-9:
+    if report is not None and float(report["active_capital"]) > 0 and float(report["available_after"]) < float(report["reserve_minimum"]) - 1e-9:
         recommended = report["recommended_rate"]
         rec_text = quota_label(recommended) if recommended else "ninguna de las cuotas disponibles"
         await query.answer(
@@ -2658,17 +2658,7 @@ async def execute_quota_callback(query, context, rate_decimal):
         f"👥 Usuarios notificados: *{notified}*\n\n"
         "La acreditación fue aplicada sobre el capital de cada inversión activa y limitada al objetivo restante de cada plan.",
         parse_mode="Markdown",
-        reply_markup=quota_keyboard(
-            round(float(rate_decimal) * 100.0, 2),
-            _quota_estimate_for_pct(round(float(rate_decimal) * 100.0, 2))
-        ))
-    if query.message:
-        context.application.create_task(
-            _restore_daily_quota_keyboard(
-                context.bot, query.message.chat_id, query.message.message_id
-            ),
-            name=f"restore-quota-{query.message.chat_id}-{query.message.message_id}",
-        )
+        reply_markup=quota_keyboard())
 
 
 async def show_daily_payment_info(query, context, rate_decimal=None):
@@ -3543,6 +3533,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "monthly_noop":
         return
     if data.startswith("monthly_month_"):
+        monthly_state_key = f"{query.message.chat_id}:{query.message.message_id}"
+        context.application.bot_data.setdefault("_monthly_preview_active", {}).pop(monthly_state_key, None)
         try:
             month_key = data.rsplit("_", 1)[1]
             year, month = int(month_key[:4]), int(month_key[4:6])
@@ -3559,27 +3551,30 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             await query.answer("Fecha inválida.", show_alert=True)
             return
-        conn = db()
-        payment = conn.execute(
-            "SELECT fecha,total,inversiones,cuota FROM pagos_diarios WHERE fecha=?", (date_iso,)
-        ).fetchone()
-        conn.close()
-        if not payment:
+        months = _monthly_rows_by_month()
+        month_key = date_value.strftime("%Y%m")
+        month_data = months.get(month_key)
+        if not month_data or date_value.day not in month_data["days"]:
             await query.answer("No hay un pago registrado para ese día.", show_alert=True)
             return
-        paid_total = float(payment["total"] or 0)
-        # No mostrar una cuota aplicada cuando no se acreditó ningún USDT.
-        pct = float(payment["cuota"] or 0) * 100.0 if paid_total > 0 else 0.0
-        await query.answer()
-        await query.message.reply_text(
-            "📅 *DETALLE DE CUOTA DIARIA*\n\n"
-            f"Fecha: *{date_iso}*\n"
-            f"Cuota aplicada: *{pct:.2f}%*\n".replace(".", ",")
-            + f"Total acreditado: *{money(payment['total'])} USDT*\n"
-            + f"Inversiones procesadas: *{int(payment['inversiones'] or 0)}*",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver al calendario", callback_data=f"monthly_month_{date_value.strftime('%Y%m')}")], [InlineKeyboardButton("🏠 Panel", callback_data="admin_home" if is_admin(user_id) else "user_home")]]),
+        await query.answer("Detalle del día resaltado durante 10 segundos.")
+        monthly_state_key = f"{query.message.chat_id}:{query.message.message_id}"
+        monthly_token = str(datetime.now().timestamp())
+        context.application.bot_data.setdefault("_monthly_preview_active", {})[monthly_state_key] = monthly_token
+        await query.edit_message_reply_markup(
+            reply_markup=_monthly_calendar_markup(
+                month_key, month_data, sorted(months.keys()), user_id,
+                highlighted_day=date_value.day,
+            )
         )
+        if query.message:
+            context.application.create_task(
+                _restore_monthly_day_button(
+                    context.bot, query.message.chat_id, query.message.message_id,
+                    month_key, user_id, context.application, monthly_token,
+                ),
+                name=f"restore-monthly-day-{query.message.chat_id}-{query.message.message_id}-{date_key}",
+            )
         return
 
     # La guía y el botón de registro deben funcionar antes de completar el registro,
@@ -3945,6 +3940,15 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("⬅️ Panel", callback_data="admin_home")]
             ])
         )
+        return
+
+    if data.startswith("quota_confirm_preview_"):
+        try:
+            code = int(data.rsplit("_", 1)[1])
+            rate_decimal = code / 10000.0
+        except ValueError:
+            await query.answer("Cuota inválida.", show_alert=True); return
+        await request_quota_confirmation(query, rate_decimal, context)
         return
 
     if data == "cancel_quota_preview":
@@ -4954,31 +4958,54 @@ def _monthly_rows_by_month():
         entry["days"][dt.day] = {"date": dt.strftime("%Y-%m-%d"), "pct": pct, "total": total, "investments": int(row["inversiones"] or 0)}
         entry["pct"] += pct
         entry["total"] += total
+    # El calendario inicial siempre abre el mes actual, aunque todavía no tenga pagos.
+    try:
+        current_dt = datetime.strptime(local_today_str(), "%Y-%m-%d")
+        current_key = current_dt.strftime("%Y%m")
+        month_names = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+        months.setdefault(current_key, {
+            "year": current_dt.year,
+            "month": current_dt.month,
+            "name": f"{month_names[current_dt.month - 1].capitalize()} {current_dt.year}",
+            "days": {}, "pct": 0.0, "total": 0.0,
+        })
+    except Exception:
+        pass
     return months
 
 
-def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id):
-    # Calendario compacto de seis columnas, sin encabezados de días de la semana.
-    # Cada día pagado muestra número arriba y porcentaje debajo en el mismo botón.
+def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id, highlighted_day=None):
     year, month = month_data["year"], month_data["month"]
-    rows = [[InlineKeyboardButton(label, callback_data="monthly_noop")
-             for label in ("Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom")]]
+    rows = [[_inline_button_with_style(
+        month_data["name"].upper(), callback_data="monthly_noop", style="primary"
+    )]]
+    rows.append([InlineKeyboardButton(label, callback_data="monthly_noop")
+                 for label in ("Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom")])
     for week in calendar.monthcalendar(year, month):
         row = []
-        for day in week:
+        for weekday, day in enumerate(week):
             if day == 0:
                 row.append(InlineKeyboardButton(" ", callback_data="monthly_noop"))
+                continue
+            callback = f"monthly_info_{year:04d}{month:02d}{day:02d}"
+            info = month_data["days"].get(day)
+            if day == highlighted_day and info:
+                pct = f"{float(info['pct']):.2f}".replace(".", ",")
+                amount = money(info["total"])
+                label = f"{day}\n{pct}%\n({amount} USDT)"
+                style = "success"
             else:
-                callback = f"monthly_info_{year:04d}{month:02d}{day:02d}"
-                row.append(InlineKeyboardButton(str(day), callback_data=callback))
+                label = str(day)
+                # weekday: azul; sábado y domingo: rojo
+                style = "danger" if weekday >= 5 else "primary"
+            row.append(_inline_button_with_style(label, callback, style=style))
         rows.append(row)
 
     monthly_total = money(month_data["total"])
     monthly_pct = f"{month_data['pct']:.2f}".replace(".", ",")
     rows.append([_inline_button_with_style(
         f"💚 Total del mes: {monthly_pct}% ({monthly_total} USDT)",
-        callback_data="monthly_noop",
-        style="success",
+        callback_data="monthly_noop", style="success",
     )])
 
     index = all_month_keys.index(month_key)
@@ -4992,6 +5019,24 @@ def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id):
     rows.append([InlineKeyboardButton("⬅️ Panel" if is_admin(user_id) else "⬅️ Menú", callback_data="admin_home" if is_admin(user_id) else "user_home")])
     return InlineKeyboardMarkup(rows)
 
+
+async def _restore_monthly_day_button(bot, chat_id, message_id, month_key, user_id, application=None, token=None):
+    await asyncio.sleep(10)
+    state = (application.bot_data.get("_monthly_preview_active", {}) if application else {})
+    state_key = f"{chat_id}:{message_id}"
+    if token is not None and state.get(state_key) != token:
+        return
+    state.pop(state_key, None)
+    try:
+        months = _monthly_rows_by_month()
+        month_data = months.get(month_key)
+        if month_data:
+            await bot.edit_message_reply_markup(
+                chat_id=chat_id, message_id=message_id,
+                reply_markup=_monthly_calendar_markup(month_key, month_data, sorted(months.keys()), user_id)
+            )
+    except Exception as exc:
+        print(f"⚠️ No se pudo restaurar el botón del calendario mensual: {exc}")
 
 
 async def show_monthly_calendar(query, user_id, year, month):
