@@ -3558,14 +3558,16 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("No hay un pago registrado para ese día.", show_alert=True)
             return
 
-        # Dos toques sobre el mismo día: primero porcentaje en verde;
-        # segundo toque, importe en otro color.
+        # Dos fases independientes, cada una visible durante 10 segundos:
+        # 1) primer clic: solo porcentaje, botón verde;
+        # 2) segundo clic en el mismo día: solo importe, otro color.
         monthly_state_key = f"{query.message.chat_id}:{query.message.message_id}"
         states = context.application.bot_data.setdefault("_monthly_day_selection", {})
+        previews = context.application.bot_data.setdefault("_monthly_preview_active", {})
         selected = states.get(monthly_state_key)
         if selected == date_key:
             detail_day = date_value.day
-            highlighted_day = date_value.day
+            highlighted_day = None
             states.pop(monthly_state_key, None)
             await query.answer("Importe de la cuota pagada.")
         else:
@@ -3575,10 +3577,21 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pct_text = f"{float(month_data['days'][date_value.day]['pct']):.2f}".replace(".", ",")
             await query.answer(f"Cuota pagada: {pct_text}%")
 
+        # Cada fase inicia su propio plazo de 10 segundos. Un clic posterior
+        # invalida el temporizador anterior para que no restaure antes de tiempo.
+        preview_token = uuid.uuid4().hex
+        previews[monthly_state_key] = preview_token
         await query.edit_message_reply_markup(
             reply_markup=_monthly_calendar_markup(
                 month_key, month_data, sorted(months.keys()), user_id,
                 highlighted_day=highlighted_day, detail_day=detail_day,
+            )
+        )
+        context.application.create_task(
+            _restore_monthly_day_button(
+                context.application.bot, query.message.chat_id,
+                query.message.message_id, month_key, user_id,
+                application=context.application, token=preview_token,
             )
         )
         return
@@ -4997,11 +5010,11 @@ def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id, hig
             info = month_data["days"].get(day)
             if day == detail_day and info:
                 amount = money(info["total"])
-                label = f"{day} | {amount} USDT"
+                label = f"{amount} USDT"
                 style = "danger"
             elif day == highlighted_day and info:
                 pct = f"{float(info['pct']):.2f}".replace(".", ",")
-                label = f"{day} | {pct}%"
+                label = f"{pct}%"
                 style = "success"
             else:
                 label = str(day)
@@ -5036,6 +5049,8 @@ async def _restore_monthly_day_button(bot, chat_id, message_id, month_key, user_
     if token is not None and state.get(state_key) != token:
         return
     state.pop(state_key, None)
+    if application:
+        application.bot_data.setdefault("_monthly_day_selection", {}).pop(state_key, None)
     try:
         months = _monthly_rows_by_month()
         month_data = months.get(month_key)
