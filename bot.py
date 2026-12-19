@@ -5131,11 +5131,12 @@ async def _scroll_monthly_amount_button(bot, chat_id, message_id, month_key, use
     text_to_scroll = f"     {amount_label}     "
     position = 0
     try:
-        # Actualiza el texto con mayor frecuencia para que el desplazamiento
-        # de derecha a izquierda sea más fluido y rápido, sin alterar los 10 s
-        # durante los que se muestra el importe.
-        for _ in range(45):
-            await asyncio.sleep(0.2)
+        # Desplazamiento más continuo: pasos breves y regulares durante
+        # prácticamente los 10 segundos completos de visualización.
+        # Telegram redibuja el teclado en cada edición; se evita acelerar más
+        # para no provocar parpadeos adicionales ni límites de edición.
+        for _ in range(60):
+            await asyncio.sleep(0.15)
             active = application.bot_data.get("_monthly_preview_active", {})
             if active.get(state_key) != token:
                 return
