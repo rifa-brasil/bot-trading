@@ -2403,6 +2403,22 @@ def local_today_str():
     return datetime.now(tz).date().isoformat()
 
 
+def previous_daily_fund():
+    """Devuelve el último fondo registrado antes del día local actual."""
+    today = local_today_str()
+    conn = db()
+    try:
+        row = conn.execute(
+            "SELECT fecha, monto FROM fondos_diarios WHERE fecha < ? ORDER BY fecha DESC LIMIT 1",
+            (today,),
+        ).fetchone()
+        if not row:
+            return None
+        return {"date": str(row["fecha"]), "amount": float(row["monto"] or 0)}
+    finally:
+        conn.close()
+
+
 def sustainability_report(rate_decimal=None):
     """Informe breve: salidas de hoy, reserva diaria/acumulada y meta +15%."""
     today = local_today_str()
@@ -2517,15 +2533,18 @@ def sustainability_keyboard(selected_pct=None, selected_amount=None):
 
 
 async def _restore_sustainability_keyboard(bot, chat_id, message_id, application=None, token=None):
+    """Restaura los porcentajes 10 segundos después de la vista previa."""
     await asyncio.sleep(10)
     key = f"{chat_id}:{message_id}"
-    active = application.bot_data.get("_sustain_preview_active", {}) if application else {}
+    active = application.bot_data.setdefault("_sustain_preview_active", {}) if application else {}
+    # Si hubo otro toque durante esos 10 segundos, el temporizador más reciente manda.
     if token is not None and active.get(key) != token:
         return
     active.pop(key, None)
     try:
         await bot.edit_message_reply_markup(
-            chat_id=chat_id, message_id=message_id, reply_markup=sustainability_keyboard()
+            chat_id=chat_id, message_id=message_id,
+            reply_markup=sustainability_keyboard(),
         )
     except Exception as exc:
         print(f"⚠️ No se pudo restaurar el teclado de sostenibilidad: {exc}")
@@ -2534,10 +2553,16 @@ async def _restore_sustainability_keyboard(bot, chat_id, message_id, application
 
 async def show_sustainability_panel(query, rate_decimal=None):
     report = sustainability_report(rate_decimal)
+    previous = previous_daily_fund()
+    previous_line = (
+        f"📆 Fondo introducido el día anterior ({previous['date']}): *{money(previous['amount'])} USDT*\n\n"
+        if previous else "📆 No hay un fondo registrado de un día anterior.\n\n"
+    )
     if report is None:
         await query.edit_message_text(
             "📊 *SOSTENIBILIDAD ECONÓMICA*\n\n"
-            f"⚠️ Falta registrar el fondo real de hoy (*{local_today_str()}*).\n\n"
+            + previous_line
+            + f"⚠️ Falta registrar el fondo real de hoy (*{local_today_str()}*).\n\n"
             "Introduce el total actual de la billetera externa en USDT.\n"
             "Ejemplo: `12500.75`",
             parse_mode="Markdown",
@@ -2548,6 +2573,7 @@ async def show_sustainability_panel(query, rate_decimal=None):
     lines = [
         "📊 *SOSTENIBILIDAD ECONÓMICA*",
         f"📅 Fecha: *{report['date']}*",
+        (f"📆 Fondo introducido el día anterior ({previous['date']}): *{money(previous['amount'])} USDT*" if previous else "📆 No hay un fondo registrado de un día anterior."),
         f"💼 Total introducido por el administrador: *{money(report['fund'])} USDT*",
         f"📈 Total invertido en planes activos: *{money(report['active_capital'])} USDT*",
         f"🧮 Base estimada de cuotas (capital + fondo − reserva): *{money(report['quota_base'])} USDT*",
@@ -3554,6 +3580,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         monthly_state_key = f"{query.message.chat_id}:{query.message.message_id}"
         context.application.bot_data.setdefault("_monthly_preview_active", {}).pop(monthly_state_key, None)
         context.application.bot_data.setdefault("_monthly_day_selection", {}).pop(monthly_state_key, None)
+        context.application.bot_data.setdefault("_monthly_amount_day", {}).pop(monthly_state_key, None)
         try:
             month_key = data.rsplit("_", 1)[1]
             year, month = int(month_key[:4]), int(month_key[4:6])
@@ -3583,12 +3610,15 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         states = context.application.bot_data.setdefault("_monthly_day_selection", {})
         previews = context.application.bot_data.setdefault("_monthly_preview_active", {})
         selected = states.get(monthly_state_key)
-        if selected == date_key:
+        show_amount = selected == date_key
+        if show_amount:
             detail_day = date_value.day
             highlighted_day = None
             states.pop(monthly_state_key, None)
+            context.application.bot_data.setdefault("_monthly_amount_day", {})[monthly_state_key] = date_key
             await query.answer("Importe de la cuota pagada.")
         else:
+            context.application.bot_data.setdefault("_monthly_amount_day", {}).pop(monthly_state_key, None)
             states[monthly_state_key] = date_key
             highlighted_day = date_value.day
             detail_day = None
@@ -3612,6 +3642,15 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 application=context.application, token=preview_token,
             )
         )
+        if show_amount:
+            amount_label = f"{money(month_data['days'][date_value.day]['total'])} USDT"
+            context.application.create_task(
+                _scroll_monthly_amount_button(
+                    context.application.bot, query.message.chat_id,
+                    query.message.message_id, month_key, user_id,
+                    amount_label, context.application, preview_token,
+                )
+            )
         return
 
     # La guía y el botón de registro deben funcionar antes de completar el registro,
@@ -3914,10 +3953,16 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(user_id):
             await query.answer("⛔ No autorizado.", show_alert=True); return
         context.user_data["await_sustainability_fund"] = True
+        previous = previous_daily_fund()
+        previous_line = (
+            f"📆 Fondo introducido el día anterior ({previous['date']}): *{money(previous['amount'])} USDT*\n\n"
+            if previous else "📆 No hay un fondo registrado de un día anterior.\n\n"
+        )
         await query.edit_message_text(
             "✏️ *REGISTRO DIARIO DEL FONDO EXTERNO*\n\n"
             f"Fecha: *{local_today_str()}*\n"
-            "Consulta el saldo total real de la billetera y envía aquí el importe en USDT.\n\n"
+            + previous_line
+            + "Consulta el saldo total real de la billetera y envía aquí el importe en USDT.\n\n"
             "Ejemplo: `12500.75`\n\nEscribe /cancelar para salir.",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancelar", callback_data="sustain_cancel")]])
@@ -3947,7 +3992,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _restore_sustainability_keyboard(
                 context.application.bot, query.message.chat_id, query.message.message_id,
                 application=context.application, token=preview_token,
-            )
+            ),
+            name=f"restore_sustainability_{preview_key}",
         )
         return
 
@@ -5026,7 +5072,7 @@ def _monthly_rows_by_month():
     return months
 
 
-def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id, highlighted_day=None, detail_day=None):
+def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id, highlighted_day=None, detail_day=None, scrolling_label=None):
     year, month = month_data["year"], month_data["month"]
     rows = [[_inline_button_with_style(
         month_data["name"].upper(), callback_data="monthly_noop", style="primary"
@@ -5045,7 +5091,7 @@ def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id, hig
             info = month_data["days"].get(day)
             if day == detail_day and info:
                 # En la segunda pulsación se muestra solamente el importe.
-                label = f"{money(info['total'])} USDT"
+                label = scrolling_label if scrolling_label is not None else f"{money(info['total'])} USDT"
                 style = "danger"
             elif day == highlighted_day and info:
                 # En la primera pulsación se muestra solamente el porcentaje.
@@ -5078,6 +5124,48 @@ def _monthly_calendar_markup(month_key, month_data, all_month_keys, user_id, hig
     return InlineKeyboardMarkup(rows)
 
 
+async def _scroll_monthly_amount_button(bot, chat_id, message_id, month_key, user_id, amount_label, application, token):
+    """Desplaza el importe dentro del botón durante el mismo plazo de 10 segundos."""
+    state_key = f"{chat_id}:{message_id}"
+    # El espacio entre repeticiones permite que el usuario lea el importe completo.
+    text_to_scroll = f"     {amount_label}     "
+    position = 0
+    try:
+        for _ in range(9):
+            await asyncio.sleep(1)
+            active = application.bot_data.get("_monthly_preview_active", {})
+            if active.get(state_key) != token:
+                return
+            rotated = text_to_scroll[position:] + text_to_scroll[:position]
+            position = (position + 1) % len(text_to_scroll)
+            months = _monthly_rows_by_month()
+            month_data = months.get(month_key)
+            if not month_data:
+                return
+            # Se vuelve a dibujar el calendario conservando el día en estado de importe.
+            try:
+                date_value = datetime.strptime(month_key, "%Y%m")
+                # El día seleccionado se guarda mientras dura la vista del importe.
+                selected = application.bot_data.get("_monthly_amount_day", {}).get(state_key)
+                if not selected:
+                    return
+                day = int(selected[-2:])
+                markup = _monthly_calendar_markup(
+                    month_key, month_data, sorted(months.keys()), user_id,
+                    detail_day=day, scrolling_label=rotated,
+                )
+                await bot.edit_message_reply_markup(
+                    chat_id=chat_id, message_id=message_id, reply_markup=markup
+                )
+            except Exception as exc:
+                # Si Telegram rechaza una edición repetida, el temporizador de
+                # restauración sigue activo y devolverá el botón a su estado normal.
+                if "Message is not modified" not in str(exc):
+                    print(f"⚠️ No se pudo desplazar el importe mensual: {exc}")
+    except Exception as exc:
+        print(f"⚠️ Error en el desplazamiento del importe mensual: {exc}")
+
+
 async def _restore_monthly_day_button(bot, chat_id, message_id, month_key, user_id, application=None, token=None):
     await asyncio.sleep(10)
     state = (application.bot_data.get("_monthly_preview_active", {}) if application else {})
@@ -5087,6 +5175,7 @@ async def _restore_monthly_day_button(bot, chat_id, message_id, month_key, user_
     state.pop(state_key, None)
     if application:
         application.bot_data.setdefault("_monthly_day_selection", {}).pop(state_key, None)
+        application.bot_data.setdefault("_monthly_amount_day", {}).pop(state_key, None)
     try:
         months = _monthly_rows_by_month()
         month_data = months.get(month_key)
